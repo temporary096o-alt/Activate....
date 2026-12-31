@@ -531,8 +531,18 @@ let cachedKey = '';
 let cachedAudioClient: GoogleGenAI | null = null;
 let cachedAudioKey = '';
 
+export function getGeminiApiKey(): string {
+  return (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GENAI_API_KEY ||
+    process.env.API_KEY ||
+    ''
+  ).trim();
+}
+
 export function isGeminiConfigured(): boolean {
-  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0) return true;
+  if (getGeminiApiKey()) return true;
   return isBridgeAvailable();
 }
 
@@ -542,7 +552,7 @@ export function isGeminiConfigured(): boolean {
  * in the chat model picker (instead of dead Gemini catalog entries).
  */
 export function getSelectableChatModels(): string[] {
-  const hasGeminiKey = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  const hasGeminiKey = Boolean(getGeminiApiKey());
   return hasGeminiKey ? [...GEMINI_CHAT_MODELS] : [...BRIDGE_CHAT_MODEL_IDS];
 }
 
@@ -570,7 +580,7 @@ export function normalizeGeminiModel(raw?: string): string {
 }
 
 export function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
   if (!cachedClient || cachedKey !== apiKey) {
     cachedClient = new GoogleGenAI({
@@ -592,7 +602,7 @@ export function getGeminiClient(): GoogleGenAI | null {
 
 // Speech generation (TTS) and Audio Transcription require v1beta on @google/genai >= 2.31
 export function getGeminiAudioClient(): GoogleGenAI | null {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
   if (!cachedAudioClient || cachedAudioKey !== apiKey) {
     cachedAudioClient = new GoogleGenAI({
@@ -1012,16 +1022,88 @@ export async function streamBridgeTurn(opts: StreamTurnOptions): Promise<StreamT
   };
 }
 
+function hasGeminiApiKey(): boolean {
+  return Boolean(getGeminiApiKey());
+}
+
+function resolveStreamModel(raw?: string): string {
+  const candidate = String(raw || '').trim();
+  if (!candidate) return DEFAULT_GEMINI_MODEL;
+  if (isBridgeModel(candidate)) return candidate;
+  if (candidate in LEGACY_RETIRED_MODEL_MAP) return LEGACY_RETIRED_MODEL_MAP[candidate];
+  if (
+    GEMINI_CHAT_MODELS.includes(candidate as any) ||
+    GEMINI_ALL_MODEL_DEFS.some((m) => m.name === candidate)
+  ) {
+    return candidate;
+  }
+  // Allow deployment-specific fallback model IDs (e.g. GEMINI_FALLBACK_MODEL)
+  // even when they are not listed in the static catalog.
+  return candidate;
+}
+
+async function streamBridgeWithGeminiFallback(
+  opts: StreamTurnOptions,
+  requestedModel: string,
+): Promise<StreamTurnResult> {
+  const candidates = Array.from(
+    new Set(
+      [
+        process.env.GEMINI_FALLBACK_MODEL || '',
+        'gemini-helium',
+        'gemini-3.5-flash-lite',
+        'gemini-3-flash-preview',
+        'gemini-3.5-flash',
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+      ]
+        .map((m) => resolveStreamModel(m))
+        .filter((m) => m && !isBridgeModel(m)),
+    ),
+  );
+  let lastErr: any;
+  for (const model of candidates) {
+    try {
+      const res = await streamGeminiTurn({ ...opts, model });
+      return { ...res, model: requestedModel };
+    } catch (err: any) {
+      lastErr = err;
+      if (opts.signal?.aborted) throw err;
+      const msg = String(err?.message || err || '');
+      if (!/404|not[ _-]?found|unsupported|invalid|permission|403|401|429|resource[_ ]?exhausted|quota|rate.?limit|503|unavailable|high demand/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr || new Error('No Gemini fallback model is available for the OpenCode bridge model.');
+}
+
 export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamTurnResult> {
-  if (isBridgeModel(normalizeGeminiModel(opts.model))) {
-    return streamBridgeTurn(opts);
+  const requestedModel = resolveStreamModel(opts.model);
+  if (isBridgeModel(requestedModel)) {
+    const canFallback = hasGeminiApiKey();
+    if (!isBridgeAvailable() && canFallback) {
+      return streamBridgeWithGeminiFallback(opts, requestedModel);
+    }
+    try {
+      return await streamBridgeTurn(opts);
+    } catch (err: any) {
+      if (canFallback && !opts.signal?.aborted) {
+        try {
+          return await streamBridgeWithGeminiFallback(opts, requestedModel);
+        } catch {
+          // Surface the original bridge error if the Gemini fallback is also unavailable.
+        }
+      }
+      throw err;
+    }
   }
   const ai = getGeminiClient();
   if (!ai) {
     throw new Error('GEMINI_API_KEY is not configured in the server environment.');
   }
 
-  const model = normalizeGeminiModel(opts.model);
+  const model = requestedModel;
   const thinkingLevel = opts.thinkingLevel
     ? sanitizeThinkingLevel(model, opts.thinkingLevel)
     : getDefaultFastThinkingLevel(model);

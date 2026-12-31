@@ -52,7 +52,6 @@ import {
 } from './server/gemini.ts';
 import {
   buildMachineSpeedMcpDoctrine,
-  buildMcpOfflineGateMessage,
   callMcpTool,
   ensureMcpServerReady,
   executeFastTypeAndSend,
@@ -1223,61 +1222,10 @@ app.post('/message', (req, res) => {
     const permanentMcpServers = getPermanentlyAttachedMcpServers(state.mcpServers);
     const readyMcpServers = state.mcpServers.filter((s) => !s.disabled && s.status === 'ready' && s.tools.length > 0);
     if (permanentMcpServers.length > 0 && readyMcpServers.length === 0) {
-      const offlineMsg = buildMcpOfflineGateMessage(permanentMcpServers);
-      pushLog('WARN', `Blocked chat turn ${requestId} (${activeModel}): permanent MCP power source offline`);
-      recordExecutionStep({
-        source: 'chat',
-        session_id: sessionId,
-        model: activeModel,
-        phase: 'ERROR',
-        ok: false,
-        note: 'Permanent Android MCP server offline; execution halted safely.',
-      });
-      const botTime = Math.floor(Date.now() / 1000);
-      sess.messages.push({
-        seq: botSeq,
-        role: 'assistant',
-        content: offlineMsg,
-        timestamp: botTime,
-        model: activeModel,
-        speaker_agent_id: agent.id,
-        speaker_agent_name: agent.name,
-      });
-      sess.message_count = sess.messages.length;
-      sess.updated_at = botTime;
-      sess.preview = offlineMsg.slice(0, 120);
-      schedulePersist(state);
-      emitStreamEvent(streamState, { type: 'delta', content: offlineMsg });
-      emitStreamEvent(streamState, {
-        type: 'done',
-        content: offlineMsg,
-        model: activeModel,
-        user_seq: userSeq,
-        bot_seq: botSeq,
-        timestamp: botTime,
-      });
-      emitStreamEvent(streamState, { type: 'stream_end' });
-      streamState.done = true;
-      for (const sub of streamState.subscribers) {
-        try {
-          sub.end();
-        } catch {
-          // ignore closed socket
-        }
-      }
-      streamState.subscribers.clear();
-      finishSync(503, {
-        status: 'error',
-        request_id: requestId,
-        session_id: sessionId,
-        model: activeModel,
-        reply: offlineMsg,
-        content: offlineMsg,
-        message: offlineMsg,
-        error: 'Permanent Android MCP server offline',
-      });
-      setTimeout(() => activeStreams.delete(requestId), 120_000);
-      return;
+      pushLog(
+        'WARN',
+        `Chat turn ${requestId} (${activeModel}) continuing without MCP tools (permanent MCP power source offline).`,
+      );
     }
 
     const toolToServer = new Map<string, McpServerConfig>();
@@ -1320,7 +1268,7 @@ app.post('/message', (req, res) => {
       `Loaded skills: ${Array.from(state.skills.keys()).join(', ')}.`,
       readyMcpServers.length > 0
         ? buildMachineSpeedMcpDoctrine(readyMcpServers)
-        : 'CRITICAL WARNING: The permanent Android MCP server (android-remote-control) is currently offline or unreachable. Do NOT pretend to execute any Android or MCP actions; clearly report the MCP connection error and ask the user to verify the live tunnel/device.',
+        : 'No MCP/Android tools are connected in this environment. Answer normal user requests directly and helpfully as a capable AI assistant. Do NOT claim to execute Android or MCP actions. Only if the user explicitly asks to control their Android device, explain briefly that the Android MCP bridge is not connected and they can configure it in Capabilities > MCP.',
       [
         'AUTONOMOUS CONTINUOUS BACKGROUND EXECUTION:',
         'You HAVE a built-in Continuous Task Runner tool `start_continuous_task`, plus `stop_continuous_task`, `get_continuous_task_status`, and `wait_seconds`.',

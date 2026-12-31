@@ -669,9 +669,13 @@ export class ContinuousTaskManager {
       const { toolToServer, geminiTools, readyServers, permanentServers, primaryAndroidServer } =
         await this.buildMcpToolSet(task.prompt);
       if (permanentServers.length > 0 && readyServers.length === 0) {
-        const offlineMsg = buildMcpOfflineGateMessage(permanentServers);
-        task.last_mcp_error = offlineMsg.slice(0, 220);
-        throw new Error(offlineMsg);
+        task.last_mcp_error = buildMcpOfflineGateMessage(permanentServers).slice(0, 220);
+        this.deps.pushLog(
+          'WARN',
+          `Background task #${task.id} continuing without MCP tools (permanent MCP offline)`,
+        );
+      } else {
+        task.last_mcp_error = '';
       }
 
       const agent = this.deps.state.agents.find((a) => a.id === task.agent_id) || this.deps.state.agents[0];
@@ -830,30 +834,16 @@ export class ContinuousTaskManager {
           );
         const agent = this.deps.state.agents.find((a) => a.id === task.agent_id) || this.deps.state.agents[0];
         if (permanentServers.length > 0 && readyServers.length === 0) {
-          const offlineMsg = buildMcpOfflineGateMessage(permanentServers);
-          task.last_mcp_error = offlineMsg.slice(0, 220);
-          task.summary = `Paused at cycle #${cycle}: Permanent Android MCP offline — waiting to reconnect...`;
-          task.updated_at = Math.floor(Date.now() / 1000);
+          task.last_mcp_error = buildMcpOfflineGateMessage(permanentServers).slice(0, 220);
           if (cycle === 1 || cycle % 6 === 0) {
-            this.appendTaskTranscript(task, 'assistant', offlineMsg);
-            if (task.origin_session_id && this.deps.pushChatNote) {
-              this.deps.pushChatNote(
-                task.origin_session_id,
-                agent?.id || 'default',
-                agent?.name || 'CowAgent',
-                `**[Task #${task.id} · Cycle #${cycle}]** ${offlineMsg}`,
-                task.id,
-              );
-            }
+            this.deps.pushLog(
+              'WARN',
+              `Continuous #${task.id} cycle #${cycle} continuing without MCP tools (permanent MCP offline).`,
+            );
           }
-          this.deps.pushLog('WARN', `Continuous #${task.id} cycle #${cycle} waiting for permanent MCP server`);
-          this.deps.persist();
-          const waited = await this.sleepWithAbort(5000, ac.signal);
-          if (!waited) break;
-          continue;
+        } else {
+          task.last_mcp_error = '';
         }
-
-        task.last_mcp_error = '';
         task.current_step = 2;
         const fallbackCfg = this.deps.state.config.chat_fallback || {};
         const loopGuard = new LoopGuard(3);

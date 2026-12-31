@@ -29,3 +29,5 @@ Or point to a remote OpenCode server:
 - `OPENCODE_SERVER_PASSWORD=<basic auth password, username is "opencode">`
 
 The browser UI never asks for a key when the backend has one of these configured.
+
+Google AI Studio / AI Studio Build automatically provides server-side `GEMINI_API_KEY`: when the OpenCode bridge is not present there, the free OpenCode model entries automatically fall back to Gemini through that key (default fallback model: `gemini-helium`, override with `GEMINI_FALLBACK_MODEL`).
