@@ -15,3 +15,17 @@ Live web preview imported from [`temporary096o-alt/CowAgent`](https://github.com
 - `npm run build` — Runs the Vite build check
 - `npm start` — Starts the server with Node.js
 - `npx --yes tsx --test server/store.test.ts` — Runs unit tests
+
+## Deploying with free models
+Local development automatically discovers the AntiGem/OpenCode bridge on the same machine. On an external host (Render/Railway/VPS/Cloud Run/etc.) configure one of these server-side env options so the free models work there too:
+
+- `OPENCODE_API_BASE=https://opencode.ai/inference/openai/v1`
+- `OPENCODE_API_KEY=<server-side OpenCode access key/token>`
+- `OPENCODE_ORG_ID=<org id, if required by the gateway>`
+
+Or point to a remote OpenCode server:
+
+- `OPENCODE_SERVER_URL=https://your-opencode-server.example.com`
+- `OPENCODE_SERVER_PASSWORD=<basic auth password, username is "opencode">`
+
+The browser UI never asks for a key when the backend has one of these configured.

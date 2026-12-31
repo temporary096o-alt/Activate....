@@ -124,17 +124,42 @@ export function isBridgeModel(model?: string): boolean {
 }
 
 interface OpencodeServerInfo {
-  port: number;
+  baseUrl: string;
   password: string;
+}
+
+interface DirectApiConfig {
+  baseUrl: string;
+  apiKey: string;
+  orgId: string;
 }
 
 let cachedServer: { info: OpencodeServerInfo; at: number } | null = null;
 const SESSION_CACHE_TTL_MS = 10_000;
 const sessionCache = new Map<string, string>();
 
+function normalizeBaseUrl(raw: string): string {
+  return String(raw || '').trim().replace(/\/+$/, '');
+}
+
 function discoverOpencodeServer(): OpencodeServerInfo | null {
   if (cachedServer && Date.now() - cachedServer.at < SESSION_CACHE_TTL_MS) {
     return cachedServer.info;
+  }
+
+  // Explicit remote/local server configuration (works on any deployment host).
+  const envUrl = (
+    process.env.OPENCODE_SERVER_URL ||
+    process.env.OPENCODE_SERVER_BASE_URL ||
+    ''
+  ).trim();
+  if (envUrl) {
+    const info: OpencodeServerInfo = {
+      baseUrl: normalizeBaseUrl(envUrl),
+      password: process.env.OPENCODE_SERVER_PASSWORD || '',
+    };
+    cachedServer = { info, at: Date.now() };
+    return info;
   }
 
   const tryPid = (pid: string): OpencodeServerInfo | null => {
@@ -160,7 +185,7 @@ function discoverOpencodeServer(): OpencodeServerInfo | null {
       }
       password = password || process.env.OPENCODE_SERVER_PASSWORD || '';
       if (!password) return null;
-      return { port, password };
+      return { baseUrl: `http://127.0.0.1:${port}`, password };
     } catch {
       return null;
     }
@@ -181,7 +206,10 @@ function discoverOpencodeServer(): OpencodeServerInfo | null {
     const envPort = Number(process.env.OPENCODE_SERVER_PORT || 0);
     const envPassword = process.env.OPENCODE_SERVER_PASSWORD || '';
     if (Number.isFinite(envPort) && envPort > 0 && envPassword) {
-      found = { port: envPort, password: envPassword };
+      found = {
+        baseUrl: `http://127.0.0.1:${envPort}`,
+        password: envPassword,
+      };
     }
   }
 
@@ -191,8 +219,28 @@ function discoverOpencodeServer(): OpencodeServerInfo | null {
   return found;
 }
 
+function getDirectApiConfig(): DirectApiConfig | null {
+  const apiKey = (
+    process.env.OPENCODE_API_KEY ||
+    process.env.OPENCODE_ACCESS_TOKEN ||
+    ''
+  ).trim();
+  if (!apiKey) return null;
+  const baseUrl = normalizeBaseUrl(
+    process.env.OPENCODE_API_BASE ||
+      process.env.OPENCODE_INFERENCE_URL ||
+      'https://opencode.ai/inference/openai/v1',
+  );
+  const orgId = (process.env.OPENCODE_ORG_ID || process.env.OPENCODE_ORG || '').trim();
+  return { baseUrl, apiKey, orgId };
+}
+
 export function isBridgeAvailable(): boolean {
-  return Boolean(discoverOpencodeServer());
+  return Boolean(discoverOpencodeServer() || getDirectApiConfig());
+}
+
+export function isDirectBridgeConfigured(): boolean {
+  return Boolean(getDirectApiConfig());
 }
 
 function basicAuth(password: string): string {
@@ -206,7 +254,7 @@ async function opencodeRequest<T = any>(
   const server = discoverOpencodeServer();
   if (!server) {
     throw new Error(
-      'OpenCode bridge server is not available. Start the OpenCode server and try again.',
+      'OpenCode bridge server is not available. Set OPENCODE_SERVER_URL or OPENCODE_API_KEY on the deployed server.',
     );
   }
 
@@ -220,10 +268,10 @@ async function opencodeRequest<T = any>(
   }
 
   try {
-    const res = await fetch(`http://127.0.0.1:${server.port}${pathName}`, {
+    const res = await fetch(`${server.baseUrl}${pathName}`, {
       method: init.method || 'GET',
       headers: {
-        Authorization: basicAuth(server.password),
+        ...(server.password ? { Authorization: basicAuth(server.password) } : {}),
         ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
@@ -303,6 +351,83 @@ export interface BridgeGenerateResult {
   };
 }
 
+async function directGenerateText(
+  modelDef: BridgeModelDef,
+  prompt: string,
+  cfg: DirectApiConfig,
+  opts: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<BridgeGenerateResult> {
+  const controller = new AbortController();
+  const timeoutMs = opts.timeoutMs ?? 150_000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onOuterAbort = () => controller.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) controller.abort();
+    else opts.signal.addEventListener('abort', onOuterAbort, { once: true });
+  }
+
+  try {
+    const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${cfg.apiKey}`,
+        ...(cfg.orgId ? { 'x-opencode-org-id': cfg.orgId } : {}),
+      },
+      body: JSON.stringify({
+        model: modelDef.id,
+        messages: [{ role: 'user', content: prompt }],
+        stream: false,
+      }),
+      signal: controller.signal,
+    });
+    const raw = await res.text();
+    let parsed: any = null;
+    try {
+      parsed = raw ? JSON.parse(raw) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      const message =
+        parsed?.error?.message ||
+        parsed?.message ||
+        parsed?.error ||
+        raw.slice(0, 300) ||
+        `HTTP ${res.status}`;
+      const err: any = new Error(String(message));
+      err.status = res.status;
+      err.code = parsed?.error?.type || parsed?.type || '';
+      throw err;
+    }
+
+    const choice = parsed?.choices?.[0];
+    const content = choice?.message?.content;
+    const text = Array.isArray(content)
+      ? content.map((part: any) => (typeof part === 'string' ? part : part?.text || '')).join('')
+      : String(content ?? parsed?.text ?? '');
+    const usage = parsed?.usage || {};
+    const promptTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
+    const completionTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
+    const total =
+      Number(usage.total_tokens || 0) ||
+      promptTokens + completionTokens ||
+      Math.max(1, Math.ceil(prompt.length / 4) + Math.ceil(text.length / 4));
+    return {
+      text,
+      usage: {
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        total_tokens: total,
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+    if (opts.signal) opts.signal.removeEventListener('abort', onOuterAbort);
+  }
+}
+
 export async function bridgeGenerateText(opts: {
   prompt: string;
   model?: string;
@@ -310,7 +435,19 @@ export async function bridgeGenerateText(opts: {
   timeoutMs?: number;
 }): Promise<BridgeGenerateResult> {
   const modelDef = getBridgeModelDef(opts.model) || getBridgeModelDef(BRIDGE_MODEL_ID)!;
-  const model = modelDef.id;
+  const directCfg = getDirectApiConfig();
+  const server = discoverOpencodeServer();
+  const forceDirect = process.env.OPENCODE_FORCE_DIRECT === '1';
+
+  if (directCfg && (forceDirect || !server)) {
+    return directGenerateText(modelDef, opts.prompt, directCfg, opts);
+  }
+  if (!server) {
+    throw new Error(
+      'No model backend is configured on this server. Set OPENCODE_API_KEY (or OPENCODE_SERVER_URL) in the deployment environment.',
+    );
+  }
+
   const runOnce = async (): Promise<BridgeGenerateResult> => {
     const sessionId = await getBridgeSession(modelDef);
     const res = await opencodeRequest<any>(
@@ -347,6 +484,13 @@ export async function bridgeGenerateText(opts: {
     if (err?.status === 404 || /session.*not found/i.test(message)) {
       sessionCache.clear();
       return await runOnce();
+    }
+    if (
+      directCfg &&
+      (err?.status >= 500 ||
+        /fetch failed|econnrefused|econnreset|timed out|abort/i.test(message))
+    ) {
+      return directGenerateText(modelDef, opts.prompt, directCfg, opts);
     }
     throw err;
   }
