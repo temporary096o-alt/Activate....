@@ -5,8 +5,20 @@ import {
   parseStructuredMcpCalls,
   type SchemaValidationResult,
 } from './orchestrator.ts';
+import {
+  BRIDGE_FREE_MODELS,
+  BRIDGE_MODEL_ID,
+  bridgeGenerateText,
+  buildBridgePrompt,
+  buildBridgeToolInstructions,
+  isBridgeAvailable,
+  isBridgeModel,
+} from './bridge.ts';
+
+const BRIDGE_CHAT_MODEL_IDS = BRIDGE_FREE_MODELS.map((m) => m.id);
 
 export const GEMINI_CHAT_MODELS = [
+  ...BRIDGE_CHAT_MODEL_IDS,
   'gemini-3.5-flash-lite',
   'gemini-3-flash-preview',
   'gemini-3.1-pro-preview',
@@ -25,6 +37,7 @@ export const GEMINI_CHAT_MODELS = [
 ] as const;
 
 export const GEMINI_VISION_MODELS = [
+  ...BRIDGE_CHAT_MODEL_IDS,
   'gemini-3.5-flash-lite',
   'gemini-3-flash-preview',
   'gemini-3.1-pro-preview',
@@ -115,6 +128,14 @@ export interface GeminiModelDef {
 }
 
 export const GEMINI_ALL_MODEL_DEFS: GeminiModelDef[] = [
+  // Free OpenCode bridge models (no extra API key needed in the preview env)
+  ...BRIDGE_FREE_MODELS.map((model) => ({
+    name: model.id,
+    alias: `${model.label} — Free via OpenCode Bridge`,
+    capabilities: model.capabilities,
+    context_window: model.context_window,
+    max_output_tokens: model.max_output_tokens,
+  })),
   // Text, Reasoning, Vision & Tool Agents
   {
     name: 'gemini-3.5-flash-lite',
@@ -439,7 +460,7 @@ export const GEMINI_ALL_MODEL_DEFS: GeminiModelDef[] = [
   },
 ];
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_GEMINI_MODEL = BRIDGE_MODEL_ID;
 export const DEFAULT_FAST_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 export const DEFAULT_CHAT_FALLBACK_CHAIN: Array<{ provider: string; model: string }> = [
@@ -511,7 +532,18 @@ let cachedAudioClient: GoogleGenAI | null = null;
 let cachedAudioKey = '';
 
 export function isGeminiConfigured(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0) return true;
+  return isBridgeAvailable();
+}
+
+/**
+ * Models that can actually answer right now. In the preview environment no
+ * Gemini API key is set, so only the free OpenCode bridge models are exposed
+ * in the chat model picker (instead of dead Gemini catalog entries).
+ */
+export function getSelectableChatModels(): string[] {
+  const hasGeminiKey = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  return hasGeminiKey ? [...GEMINI_CHAT_MODELS] : [...BRIDGE_CHAT_MODEL_IDS];
 }
 
 const LEGACY_RETIRED_MODEL_MAP: Record<string, string> = {
@@ -848,7 +880,142 @@ const NON_STREAMING_INTERACTION_MODELS = new Set<string>([
   'gemini-4-carbon',
 ]);
 
+export async function streamBridgeTurn(opts: StreamTurnOptions): Promise<StreamTurnResult> {
+  const model = normalizeGeminiModel(opts.model);
+  const cleanHistory = filterCleanGeminiHistory(opts.history);
+  const dedupedTools = dedupeGeminiTools(opts.tools);
+  const hasTools = Boolean(dedupedTools.length > 0 && opts.executeTool);
+  const allowedToolNames = new Set(dedupedTools.map((t) => t.name));
+  const toolInstructions = hasTools ? buildBridgeToolInstructions(dedupedTools) : '';
+  const maxRounds = hasTools ? Math.max(1, Math.min(12, opts.maxToolRounds ?? 8)) : 1;
+  const toolsExecuted: string[] = [];
+  let usedStructuredFallback = false;
+  let roundContext = '';
+  let finalText = '';
+  let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+
+  const emitChunks = async (text: string): Promise<void> => {
+    for (let i = 0; i < text.length; i += 32) {
+      if (opts.signal?.aborted) break;
+      opts.onDelta(text.slice(i, i + 32));
+      await new Promise((r) => setTimeout(r, 8));
+    }
+  };
+
+  const runSingleToolCall = async (toolName: string, rawArgs: Record<string, any>) => {
+    let effectiveArgs = rawArgs;
+    if (opts.validateToolArgs) {
+      const validation = opts.validateToolArgs(toolName, rawArgs);
+      effectiveArgs = validation.coercedArgs;
+      if (!validation.valid) {
+        const errText = JSON.stringify({
+          error: `Argument validation failed for "${toolName}": ${validation.errors.join(' ')}`,
+        });
+        opts.onToolStart?.(toolName, rawArgs);
+        opts.onToolEnd?.(toolName, errText, false);
+        return { ok: false, output: errText };
+      }
+    }
+    opts.onToolStart?.(toolName, effectiveArgs);
+    toolsExecuted.push(toolName);
+    try {
+      const output = await opts.executeTool!(toolName, effectiveArgs);
+      opts.onToolEnd?.(toolName, output.slice(0, 600), true);
+      return { ok: true, output };
+    } catch (err: any) {
+      const errText = JSON.stringify({ error: err?.message || String(err) });
+      opts.onToolEnd?.(toolName, errText, false);
+      return { ok: false, output: errText };
+    }
+  };
+
+  for (let round = 0; round < maxRounds; round++) {
+    if (opts.signal?.aborted) break;
+    const prompt = buildBridgePrompt({
+      systemInstruction: opts.systemInstruction,
+      history: cleanHistory,
+      prompt: opts.prompt,
+      extraContext: [toolInstructions, roundContext].filter(Boolean).join('\n\n'),
+    });
+    const res = await bridgeGenerateText({ prompt, model, signal: opts.signal });
+    const raw = String(res.text || '').trim();
+    if (res.usage.total_tokens > 0) usage = res.usage;
+
+    const structuredCalls = hasTools ? parseStructuredMcpCalls(raw, allowedToolNames) : [];
+    if (structuredCalls.length === 0) {
+      finalText = raw;
+      break;
+    }
+
+    usedStructuredFallback = true;
+    const outputs: string[] = [];
+    const canParallel = canParallelizeToolBatch(structuredCalls.map((c) => c.name));
+    if (canParallel) {
+      const batch = await Promise.all(
+        structuredCalls.map((sc) => runSingleToolCall(sc.name, sc.arguments || {})),
+      );
+      structuredCalls.forEach((sc, idx) => {
+        outputs.push(`[${sc.name}] ${batch[idx].ok ? 'OK' : 'ERROR'}: ${batch[idx].output.slice(0, 6000)}`);
+      });
+    } else {
+      for (const sc of structuredCalls) {
+        if (opts.signal?.aborted) break;
+        const r = await runSingleToolCall(sc.name, sc.arguments || {});
+        outputs.push(`[${sc.name}] ${r.ok ? 'OK' : 'ERROR'}: ${r.output.slice(0, 6000)}`);
+      }
+    }
+    roundContext +=
+      `\n\nASSISTANT TOOL CALL:\n${raw}\n\nTOOL EXECUTION RESULTS:\n${outputs.join('\n')}`;
+  }
+
+  if (!finalText && toolsExecuted.length > 0 && !opts.signal?.aborted) {
+    try {
+      const res = await bridgeGenerateText({
+        model,
+        signal: opts.signal,
+        prompt: buildBridgePrompt({
+          systemInstruction: opts.systemInstruction,
+          history: cleanHistory,
+          prompt: opts.prompt,
+          extraContext: `${toolInstructions}\n${roundContext}\n\nSummarize the real tool results and the exact next state in 2-4 concise sentences. Do not call more tools.`,
+        }),
+      });
+      finalText = String(res.text || '').trim();
+      if (res.usage.total_tokens > 0) usage = res.usage;
+    } catch {
+      finalText = `Executed ${toolsExecuted.length} real MCP tool call(s) on \`${model}\`.`;
+    }
+  }
+
+  if (finalText && !opts.signal?.aborted) {
+    await emitChunks(finalText);
+  }
+
+  const approxPromptTokens = Math.max(
+    1,
+    Math.ceil((opts.prompt.length + opts.systemInstruction.length) / 4),
+  );
+  const approxCompletionTokens = Math.max(1, Math.ceil(finalText.length / 4));
+  return {
+    text: finalText,
+    model,
+    toolsExecuted,
+    usedStructuredFallback,
+    usage:
+      usage.total_tokens > 0
+        ? usage
+        : {
+            prompt_tokens: approxPromptTokens,
+            completion_tokens: approxCompletionTokens,
+            total_tokens: approxPromptTokens + approxCompletionTokens,
+          },
+  };
+}
+
 export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamTurnResult> {
+  if (isBridgeModel(normalizeGeminiModel(opts.model))) {
+    return streamBridgeTurn(opts);
+  }
   const ai = getGeminiClient();
   if (!ai) {
     throw new Error('GEMINI_API_KEY is not configured in the server environment.');
@@ -1367,11 +1534,10 @@ export async function runGeminiWithFallback(
   },
 ): Promise<StreamTurnResult> {
   const runTurn = opts._turnRunner || streamGeminiTurn;
-  if (!opts._turnRunner && !isGeminiConfigured()) {
+  const primaryModel = normalizeGeminiModel(opts.model);
+  if (!opts._turnRunner && !isGeminiConfigured() && !isBridgeModel(primaryModel)) {
     throw new Error('GEMINI_API_KEY is not configured in the server environment. Add your Gemini API key in Settings > Secrets to enable real Gemini responses across all models.');
   }
-
-  const primaryModel = normalizeGeminiModel(opts.model);
   // Strict isolation by default: NEVER silently swap to another model unless fallbackEnabled === true
   const useFallback = opts.fallbackEnabled === true;
   const fallbackModels = useFallback
@@ -1423,11 +1589,22 @@ export async function runGeminiWithFallback(
 }
 
 export async function optimizePromptText(prompt: string, model = DEFAULT_GEMINI_MODEL): Promise<string> {
+  const primary = normalizeGeminiModel(model);
+  if (isBridgeModel(primary)) {
+    try {
+      const res = await bridgeGenerateText({
+        model: primary,
+        prompt: `Rewrite the following user prompt to be clearer, more specific, and more effective for an AI assistant. Return only the improved prompt with no preamble or quotes:\n\n${prompt}`,
+      });
+      return String(res.text || prompt).trim() || prompt;
+    } catch {
+      return prompt;
+    }
+  }
   const ai = getGeminiClient();
   if (!ai) {
     throw new Error('GEMINI_API_KEY is not configured in the server environment.');
   }
-  const primary = normalizeGeminiModel(model);
   const candidates = [primary, DEFAULT_FAST_GEMINI_MODEL, 'gemini-3-flash-preview'].filter(
     (m, i, arr) => arr.indexOf(m) === i,
   );

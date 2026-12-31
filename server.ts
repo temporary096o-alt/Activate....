@@ -41,6 +41,7 @@ import {
   GEMINI_ALL_MODEL_DEFS,
   GEMINI_CHAT_MODELS,
   getCachedGeminiCapabilities,
+  getSelectableChatModels,
   getDefaultFastThinkingLevel,
   isGeminiConfigured,
   normalizeGeminiModel,
@@ -965,7 +966,7 @@ function buildSessionSettingsResponse(sess: SessionRecord) {
         {
           id: 'gemini',
           label: { zh: 'Google Gemini', en: 'Google Gemini' },
-          models: [...GEMINI_CHAT_MODELS],
+          models: getSelectableChatModels(),
           labels: geminiLabels,
         },
       ],

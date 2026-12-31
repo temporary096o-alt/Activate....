@@ -179,13 +179,17 @@ function scrollChatToBottom(force) {
 function _updateScrollToBottomBtn() {
     const btn = document.getElementById('scroll-to-bottom-btn');
     if (!btn) return;
-    const distFromBottom = messagesDiv.scrollHeight - messagesDiv.scrollTop - messagesDiv.clientHeight;
-    btn.classList.toggle('hidden', _autoScrollEnabled || distFromBottom <= _SCROLL_THRESHOLD);
+    const msgEl = document.getElementById('chat-messages') || (typeof messagesDiv !== 'undefined' ? messagesDiv : null);
+    if (!msgEl) return;
+    const distFromBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight;
+    const autoScroll = typeof _autoScrollEnabled !== 'undefined' && _autoScrollEnabled;
+    const threshold = typeof _SCROLL_THRESHOLD !== 'undefined' ? _SCROLL_THRESHOLD : 80;
+    btn.classList.toggle('hidden', autoScroll || distFromBottom <= threshold);
 }
 
 function refreshChatScrollControls() {
     _updateScrollToBottomBtn();
-    if (!_autoScrollEnabled) return;
+    if (typeof _autoScrollEnabled === 'undefined' || !_autoScrollEnabled) return;
     scrollChatToBottom();
 }
 
