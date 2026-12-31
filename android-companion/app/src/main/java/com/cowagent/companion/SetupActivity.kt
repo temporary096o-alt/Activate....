@@ -57,6 +57,22 @@ class SetupActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (prefs.pendingEnableAfterOverlay && Settings.canDrawOverlays(this)) {
+            prefs.pendingEnableAfterOverlay = false
+            val next = prefs.loadConfig().copy(enabled = true, alwaysVisible = true)
+            prefs.saveConfig(next)
+            val svc = Intent(this, FloatingCapsuleService::class.java)
+                .setAction(FloatingCapsuleService.ACTION_START)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc)
+                } else {
+                    startService(svc)
+                }
+            }
+            lifecycleScope.launch { client.pushPreferences(next) }
+            Toast.makeText(this, "Overlay granted — floating capsule is now active globally.", Toast.LENGTH_LONG).show()
+        }
         refreshPermissionSummary()
     }
 
@@ -160,11 +176,14 @@ class SetupActivity : AppCompatActivity() {
         permSummary = bodyText("Checking current permission status...")
         step2.addView(permSummary)
         step2.addView(actionButton("1. Allow Display Over Other Apps") {
+            prefs.pendingEnableAfterOverlay = true
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName"),
             )
-            startActivity(intent)
+            runCatching { startActivity(intent) }.onFailure {
+                Toast.makeText(this, "Open Settings > Apps > CowAgent Companion > Display over other apps.", Toast.LENGTH_LONG).show()
+            }
         })
         step2.addView(actionButton("2. Allow Notifications") {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -177,10 +196,16 @@ class SetupActivity : AppCompatActivity() {
             micLauncher.launch(Manifest.permission.RECORD_AUDIO)
         })
         step2.addView(actionButton("4. Set Battery to Unrestricted") {
-            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-            runCatching { startActivity(intent) }.onFailure {
-                Toast.makeText(this, "Open Settings > Apps > CowAgent Companion > Battery > Unrestricted.", Toast.LENGTH_LONG).show()
-            }
+            val directIntent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName"),
+            )
+            val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            runCatching { startActivity(directIntent) }
+                .recoverCatching { startActivity(fallbackIntent) }
+                .onFailure {
+                    Toast.makeText(this, "Open Settings > Apps > CowAgent Companion > Battery > Unrestricted.", Toast.LENGTH_LONG).show()
+                }
         })
         root.addView(step2)
 

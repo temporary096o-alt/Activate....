@@ -94,6 +94,7 @@ import {
   normalizeExecutionSpeed,
   sanitizeCapsuleSettings,
 } from './server/speed.ts';
+import { buildZipFromDirectory } from './server/zip.ts';
 import { CallingManager, parseCallingCommand } from './server/telephony/manager.ts';
 import { TelephonyLiveBridgeHub } from './server/telephony/live-bridge.ts';
 import {
@@ -198,6 +199,7 @@ const PUBLIC_API_EXEMPT = new Set([
   '/auth/login',
   '/auth/logout',
   '/auth/pair',
+  '/api/companion/download',
   '/instance-sw.js',
 ]);
 
@@ -2375,18 +2377,35 @@ app.get('/api/companion/capsule-config', (req, res) => {
   });
 });
 
+let cachedCompanionZip: { buffer: Buffer; builtAtMs: number; fileCount: number } | null = null;
+
 app.get('/api/companion/download', (_req, res) => {
-  const zipPath = path.resolve(process.cwd(), 'data', 'downloads', 'cowagent-android-companion.zip');
-  if (!fs.existsSync(zipPath)) {
+  const srcDir = path.resolve(process.cwd(), 'android-companion');
+  if (!fs.existsSync(srcDir)) {
     return res.status(404).json({
       status: 'error',
-      message: 'Companion source ZIP is not packaged yet. Run the packaging script or open android-companion/ directly.',
+      message: 'android-companion source directory not found on server.',
     });
   }
-  res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', 'attachment; filename="cowagent-android-companion.zip"');
-  res.setHeader('Cache-Control', 'no-store');
-  res.sendFile(zipPath);
+  try {
+    const now = Date.now();
+    if (!cachedCompanionZip || now - cachedCompanionZip.builtAtMs > 15_000) {
+      const built = buildZipFromDirectory(srcDir, 'android-companion');
+      cachedCompanionZip = { buffer: built.buffer, builtAtMs: now, fileCount: built.fileCount };
+    }
+    const zipBuf = cachedCompanionZip.buffer;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="cowagent-android-companion.zip"');
+    res.setHeader('Content-Length', String(zipBuf.length));
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(200).end(zipBuf);
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'error',
+      message: `Failed to package companion source: ${err?.message || String(err)}`,
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------

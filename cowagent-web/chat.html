@@ -230,6 +230,7 @@
 <!--#include templates/modals/instance-dialogs.html-->
 <!--#include templates/modals/assets-dialogs.html-->
 <!--#include templates/modals/pwa-install.html-->
+<!--#include templates/modals/floating-capsule.html-->
 
     <!-- Split out of a single console.js. These are classic scripts, not
          modules: they share one global scope and `defer` runs them in this
@@ -260,6 +261,7 @@
          backend request, and auth.js consults instanceActive() on a 401. -->
     <script defer src="/assets/js/core/instances.js"></script>
     <script defer src="/assets/js/core/pwa.js"></script>
+    <script defer src="/assets/js/core/floating-capsule.js"></script>
 
     <!-- Ahead of chat/, not with the other views: chat/state.js computes
          sessionId at load time and activeSessionStorageKey() reads

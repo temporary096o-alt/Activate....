@@ -9,7 +9,11 @@ import android.util.Log
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
+            intent.action != Intent.ACTION_MY_PACKAGE_REPLACED
+        ) {
+            return
+        }
         val prefs = CapsulePrefs(context)
         val cfg = prefs.loadConfig()
         if (!cfg.enabled || !cfg.alwaysVisible) return

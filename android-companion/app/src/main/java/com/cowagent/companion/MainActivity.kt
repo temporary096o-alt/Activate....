@@ -32,6 +32,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: CapsulePrefs
     private lateinit var client: CowAgentClient
     private lateinit var statusText: TextView
+    private var assistantStatusBtn: Button? = null
+    private var overlayActionBtn: Button? = null
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -52,18 +54,96 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = CapsulePrefs(this)
         client = CowAgentClient(prefs)
-        if (!prefs.setupCompleted && prefs.backendUrl.isEmpty()) {
+        val isDeepLink = intent?.data?.scheme == "cowagent" && intent?.data?.host == "capsule"
+        if (!isDeepLink && !prefs.setupCompleted && prefs.backendUrl.isEmpty()) {
             startActivity(Intent(this, SetupActivity::class.java))
             finish()
             return
         }
         setContentView(buildContentView())
         refreshStatus()
+        handleDeepLinkIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        if (prefs.pendingEnableAfterOverlay && Settings.canDrawOverlays(this)) {
+            prefs.pendingEnableAfterOverlay = false
+            val next = prefs.loadConfig().copy(enabled = true, alwaysVisible = true)
+            prefs.saveConfig(next)
+            sendServiceAction(FloatingCapsuleService.ACTION_START)
+            lifecycleScope.launch { client.pushPreferences(next) }
+            Toast.makeText(this, "Global floating capsule enabled across all screens.", Toast.LENGTH_LONG).show()
+        }
         refreshStatus()
+    }
+
+    private fun handleDeepLinkIntent(incoming: Intent?) {
+        val uri = incoming?.data ?: return
+        if (uri.scheme != "cowagent" || uri.host != "capsule") return
+        val path = uri.path.orEmpty().trim('/').lowercase()
+        when (path) {
+            "permissions", "enable", "start", "" -> {
+                if (!Settings.canDrawOverlays(this)) {
+                    prefs.pendingEnableAfterOverlay = true
+                    openOverlayPermissionSettings()
+                } else {
+                    val next = prefs.loadConfig().copy(enabled = true)
+                    prefs.saveConfig(next)
+                    sendServiceAction(FloatingCapsuleService.ACTION_START)
+                    lifecycleScope.launch { client.pushPreferences(next) }
+                    Toast.makeText(this, "Global floating capsule started.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            "settings" -> {
+                // Main screen already displays Floating Capsule settings
+            }
+            "assistant" -> {
+                openAssistantSettings()
+            }
+        }
+    }
+
+    private fun openOverlayPermissionSettings() {
+        prefs.pendingEnableAfterOverlay = true
+        val overlayIntent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName"),
+        )
+        runCatching { startActivity(overlayIntent) }.onFailure {
+            Toast.makeText(this, "Open Android Settings > Apps > CowAgent Companion > Display over other apps.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun openBatteryUnrestrictedSettings() {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            Toast.makeText(this, "Battery is already set to Unrestricted.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val directIntent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName"),
+        )
+        val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        runCatching { startActivity(directIntent) }
+            .recoverCatching { startActivity(fallbackIntent) }
+            .onFailure {
+                Toast.makeText(this, "Open Android Settings > Apps > CowAgent Companion > Battery > Unrestricted.", Toast.LENGTH_LONG).show()
+            }
+    }
+
+    private fun openAssistantSettings() {
+        val intent = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, "Open Android Settings > Apps > Default apps > Digital assistant app.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun dp(value: Int): Int =
@@ -172,16 +252,16 @@ class MainActivity : AppCompatActivity() {
 
         // 2. Permissions & System Integration Card
         val permCard = cardContainer()
-        permCard.addView(sectionTitle("Permissions & System Integration"))
-        permCard.addView(helperText("Overlay draws the floating capsule over other apps. Microphone is optional for voice prompts."))
-        permCard.addView(makeButton("Grant Display Over Other Apps") {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName"),
-            )
-            startActivity(intent)
-        })
-        permCard.addView(makeButton("Grant Notification & Microphone Permissions") {
+        permCard.addView(sectionTitle("Phone Permissions (Required for Global Float)"))
+        permCard.addView(helperText("Grant Display over other apps first. Once you allow it in Settings and return, the global capsule starts automatically over your home screen and other apps."))
+        overlayActionBtn = makeButton(
+            if (Settings.canDrawOverlays(this)) "Display Over Other Apps · Granted" else "1. Allow Display Over Other Apps",
+            primary = !Settings.canDrawOverlays(this),
+        ) {
+            openOverlayPermissionSettings()
+        }
+        permCard.addView(overlayActionBtn)
+        permCard.addView(makeButton("2. Allow Notifications & Microphone") {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                     notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -191,25 +271,23 @@ class MainActivity : AppCompatActivity() {
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         })
-        permCard.addView(makeButton("Battery Optimization Guidance") {
-            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-            runCatching { startActivity(intent) }.onFailure {
-                Toast.makeText(this, "Open Android Settings > Apps > CowAgent Companion > Battery > Unrestricted.", Toast.LENGTH_LONG).show()
-            }
+        permCard.addView(makeButton("3. Allow Unrestricted Battery") {
+            openBatteryUnrestrictedSettings()
         })
-        permCard.addView(helperText("Xiaomi / MIUI / HyperOS / Oppo / Vivo / Realme tip: also enable 'Display pop-up windows while running in background' and 'Autostart' inside App Info so the capsule stays visible over other apps."))
-        permCard.addView(makeButton("Open App Info (OEM Popup / Autostart)") {
+        permCard.addView(helperText("Vivo / FuntouchOS / OriginOS, Xiaomi, Oppo & Realme tip: open App Info and enable 'Display pop-up windows while running in background' (or Floating window) + 'Autostart' so the capsule stays visible everywhere."))
+        permCard.addView(makeButton("Open App Info (Background Pop-up / Autostart)") {
             val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
             runCatching { startActivity(intent) }.onFailure {
                 Toast.makeText(this, "Open Settings > Apps > CowAgent Companion > Permissions.", Toast.LENGTH_LONG).show()
             }
         })
-        permCard.addView(makeButton("Open Default Digital Assistant Settings") {
-            val intent = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)
-            runCatching { startActivity(intent) }.onFailure {
-                Toast.makeText(this, "Open Android Settings > Apps > Default apps > Digital assistant app.", Toast.LENGTH_LONG).show()
-            }
-        })
+        assistantStatusBtn = makeButton(
+            "Default digital assistant · ${if (CapsulePrefs.isDefaultDigitalAssistant(this)) "On" else "Off"}",
+        ) {
+            openAssistantSettings()
+        }
+        permCard.addView(helperText("Call CowAgent without the capsule: set as default digital assistant to summon with a long press."))
+        permCard.addView(assistantStatusBtn)
         permCard.addView(makeButton("Open First-Launch Setup Wizard") {
             startActivity(Intent(this, SetupActivity::class.java))
         })
@@ -231,9 +309,9 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(callCard)
 
-        // 3. Floating Capsule Settings (All 11 synced settings)
+        // 3. Floating Capsule Settings (Matches Floating Capsule screen + synced settings)
         val capCard = cardContainer()
-        capCard.addView(sectionTitle("Floating Capsule Settings"))
+        capCard.addView(sectionTitle("Floating capsule"))
 
         fun updateCfg(transform: (CapsuleConfig) -> CapsuleConfig) {
             val next = transform(prefs.loadConfig())
@@ -242,7 +320,16 @@ class MainActivity : AppCompatActivity() {
             lifecycleScope.launch { client.pushPreferences(next) }
         }
 
+        capCard.addView(makeSwitch("Always (keep CowAgent icon on screen even with no tasks)", cfg.alwaysVisible) { v ->
+            updateCfg { it.copy(alwaysVisible = v) }
+        })
         capCard.addView(makeSwitch("Enable floating capsule", cfg.enabled) { v ->
+            if (v && !Settings.canDrawOverlays(this)) {
+                updateCfg { it.copy(enabled = true) }
+                Toast.makeText(this, "Allow Display Over Other Apps to float globally.", Toast.LENGTH_LONG).show()
+                openOverlayPermissionSettings()
+                return@makeSwitch
+            }
             updateCfg { it.copy(enabled = v) }
             if (v && Settings.canDrawOverlays(this)) {
                 sendServiceAction(FloatingCapsuleService.ACTION_START)
@@ -250,23 +337,21 @@ class MainActivity : AppCompatActivity() {
                 sendServiceAction(FloatingCapsuleService.ACTION_STOP)
             }
         })
-        capCard.addView(makeSwitch("Always visible (auto-restore on boot)", cfg.alwaysVisible) { v ->
-            updateCfg { it.copy(alwaysVisible = v) }
-        })
         capCard.addView(makeSwitch("Auto-hide at screen edge", cfg.autoHideEdge) { v ->
             updateCfg { it.copy(autoHideEdge = v) }
         })
-        capCard.addView(makeSwitch("Hide in fullscreen apps", cfg.hideInFullscreen) { v ->
+        capCard.addView(makeSwitch("Hide capsule in fullscreen", cfg.hideInFullscreen) { v ->
             updateCfg { it.copy(hideInFullscreen = v) }
         })
-        capCard.addView(makeSwitch("Enable Quick Settings tile", cfg.quickSettingsEnabled) { v ->
+        capCard.addView(makeSwitch("Available in Quick Settings", cfg.quickSettingsEnabled) { v ->
             updateCfg { it.copy(quickSettingsEnabled = v) }
         })
         capCard.addView(makeSwitch("Show default assistant hint", cfg.defaultAssistantHint) { v ->
             updateCfg { it.copy(defaultAssistantHint = v) }
         })
 
-        // Idle opacity slider (0.25 .. 1.00)
+        // Look: Idle opacity slider (0.25 .. 1.00)
+        capCard.addView(helperText("Look"))
         val opacityLabel = helperText("Idle opacity: ${(cfg.idleOpacity * 100).toInt()}%")
         capCard.addView(opacityLabel)
         capCard.addView(SeekBar(this).apply {
@@ -283,8 +368,8 @@ class MainActivity : AppCompatActivity() {
             })
         })
 
-        // Card size slider (0.75 .. 1.35)
-        val sizeLabel = helperText("Card size: ${(cfg.cardSize * 100).toInt()}%")
+        // Look: Card size slider (0.75 .. 1.35)
+        val sizeLabel = helperText("Card size: ${CapsulePrefs.cardSizeLabel(cfg.cardSize)}")
         capCard.addView(sizeLabel)
         capCard.addView(SeekBar(this).apply {
             max = 60
@@ -292,7 +377,7 @@ class MainActivity : AppCompatActivity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     val value = 0.75f + progress / 100f
-                    sizeLabel.text = "Card size: ${(value * 100).toInt()}%"
+                    sizeLabel.text = "Card size: ${CapsulePrefs.cardSizeLabel(value)}"
                     if (fromUser) updateCfg { it.copy(cardSize = value) }
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
@@ -301,10 +386,10 @@ class MainActivity : AppCompatActivity() {
         })
 
         // Shortcut checkboxes
-        capCard.addView(helperText("Capsule Shortcuts (synced with Web Dashboard):"))
+        capCard.addView(helperText("Capsule shortcuts (synced with Web Console):"))
         CapsulePrefs.ALLOWED_SHORTCUTS.forEach { key ->
             val cb = CheckBox(this).apply {
-                text = key.replaceFirstChar { it.uppercase() }
+                text = CapsulePrefs.shortcutDisplayLabel(key)
                 isChecked = key in cfg.shortcuts
                 setTextColor(Color.parseColor("#F3F6FA"))
                 setOnCheckedChangeListener { _, checked ->
@@ -344,14 +429,15 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Capsule position restored.", Toast.LENGTH_SHORT).show()
         })
 
-        capCard.addView(makeButton("Start Floating Capsule", primary = true) {
+        capCard.addView(makeButton("Start Global Floating Capsule", primary = true) {
             if (!Settings.canDrawOverlays(this)) {
                 Toast.makeText(this, "Grant Display Over Other Apps permission first.", Toast.LENGTH_LONG).show()
+                openOverlayPermissionSettings()
                 return@makeButton
             }
             prefs.saveConfig(prefs.loadConfig().copy(enabled = true))
             sendServiceAction(FloatingCapsuleService.ACTION_START)
-            Toast.makeText(this, "Floating capsule started.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Global floating capsule started.", Toast.LENGTH_SHORT).show()
         })
         capCard.addView(makeButton("Stop Floating Capsule") {
             prefs.saveConfig(prefs.loadConfig().copy(enabled = false))
@@ -415,6 +501,9 @@ class MainActivity : AppCompatActivity() {
         val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
         val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val contactsOk = ContactsHelper.hasPermission(this)
-        statusText.text = "Capsule: ${if (capsuleActive) "Active" else "Stopped"} · Overlay: ${if (overlayOk) "OK" else "Needed"} · Mic: ${if (micOk) "OK" else "Opt"} · Contacts: ${if (contactsOk) "OK" else "Opt"} · Battery: ${if (batteryOk) "Unrestricted" else "Opt"}"
+        val assistantOn = CapsulePrefs.isDefaultDigitalAssistant(this)
+        overlayActionBtn?.text = if (overlayOk) "Display Over Other Apps · Granted" else "1. Allow Display Over Other Apps"
+        assistantStatusBtn?.text = "Default digital assistant · ${if (assistantOn) "On" else "Off"}"
+        statusText.text = "Capsule: ${if (capsuleActive) "Active" else "Stopped"} · Overlay: ${if (overlayOk) "OK" else "Needed"} · Mic: ${if (micOk) "OK" else "Opt"} · Contacts: ${if (contactsOk) "OK" else "Opt"} · Battery: ${if (batteryOk) "Unrestricted" else "Opt"} · Assistant: ${if (assistantOn) "On" else "Off"}"
     }
 }

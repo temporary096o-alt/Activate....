@@ -55,6 +55,15 @@
                     <span id="pwa-install-label" class="hidden sm:inline" data-i18n="pwa_install_btn">Install App</span>
                 </button>
 
+                <!-- Floating Capsule Permissions & Settings trigger -->
+                <button id="fc-header-btn" type="button" onclick="openFloatingCapsuleModal && openFloatingCapsuleModal()"
+                        class="p-2 rounded-lg text-slate-500 dark:text-slate-400
+                               hover:bg-slate-100 dark:hover:bg-white/10
+                               cursor-pointer transition-colors duration-150"
+                        title="Floating capsule & phone permissions" aria-label="Floating capsule">
+                    <i class="fas fa-circle-dot text-base"></i>
+                </button>
+
                 <!-- Approval inbox: only while background tasks are on (see approvals.js) -->
                 <div id="approval-bell" class="relative hidden">
                     <button id="approval-bell-btn" class="relative p-2 rounded-lg text-slate-500 dark:text-slate-400

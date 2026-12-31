@@ -6,7 +6,10 @@
     <string name="notification_channel_name">CowAgent Floating Capsule</string>
     <string name="notification_channel_desc">Keeps the draggable CowAgent assistant capsule available over other apps.</string>
     <string name="notification_title">CowAgent capsule active</string>
-    <string name="notification_body">Tap to open settings or use the floating capsule.</string>
+    <string name="notification_body">Tap to open settings or use the floating capsule over any app.</string>
+    <string name="notification_title_hidden">CowAgent capsule hidden</string>
+    <string name="notification_body_hidden">Tap Show Capsule to bring it back on screen.</string>
     <string name="action_pause">Hide Capsule</string>
+    <string name="action_show">Show Capsule</string>
     <string name="action_open">Settings</string>
 </resources>

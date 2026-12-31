@@ -398,7 +398,8 @@ function renderBoardOrchestratorPanel(orch) {
                     <p class="text-[10px] text-slate-400 mt-0.5">Floating over other Android apps requires installing the native companion APK built from <code class="font-mono">android-companion/</code>. A browser/PWA app cannot draw over other apps.</p>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
-                    <a href="/api/companion/download" download="cowagent-android-companion.zip" class="px-2 py-1 rounded bg-primary-500 hover:bg-primary-600 text-white text-[10px] font-medium whitespace-nowrap"><i class="fas fa-download mr-1"></i>Download Source ZIP</a>
+                    <button type="button" onclick="openFloatingCapsuleModal && openFloatingCapsuleModal()" class="px-2 py-1 rounded bg-blue-500 hover:bg-blue-400 text-white text-[10px] font-medium cursor-pointer whitespace-nowrap"><i class="fas fa-shield-halved mr-1"></i>Permissions &amp; Setup</button>
+                    <button type="button" onclick="downloadCompanionSourceZip && downloadCompanionSourceZip(this)" class="px-2 py-1 rounded bg-primary-500 hover:bg-primary-600 text-white text-[10px] font-medium cursor-pointer whitespace-nowrap"><i class="fas fa-download mr-1"></i>Download Source ZIP</button>
                     <button type="button" onclick="restoreCapsulePosition()" class="px-2 py-1 rounded border border-slate-200 dark:border-white/10 text-[10px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/5 cursor-pointer whitespace-nowrap">Restore Position</button>
                 </div>
             </div>

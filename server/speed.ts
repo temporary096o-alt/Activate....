@@ -107,7 +107,31 @@ export const DEFAULT_CAPSULE_SETTINGS: CapsuleSettings = {
   last_y_ratio: 0.58,
 };
 
-const ALLOWED_CAPSULE_SHORTCUTS = new Set(['ask', 'voice', 'tasks', 'speed', 'models', 'mcp', 'history']);
+const ALLOWED_CAPSULE_SHORTCUTS = new Set([
+  'ask_screen',
+  'voice',
+  'ask',
+  'tasks',
+  'hide',
+  'speed',
+  'models',
+  'mcp',
+  'history',
+]);
+
+const SHORTCUT_ALIASES: Record<string, string> = {
+  talk: 'voice',
+  type: 'ask',
+  saved_tasks: 'tasks',
+  saved: 'tasks',
+  screen: 'ask_screen',
+  ask_about_screen: 'ask_screen',
+};
+
+function normalizeCapsuleShortcut(raw: unknown): string {
+  const key = String(raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return SHORTCUT_ALIASES[key] || key;
+}
 
 function clampNum(val: unknown, min: number, max: number, fallback: number): number {
   const n = Number(val);
@@ -121,7 +145,13 @@ export function sanitizeCapsuleSettings(
 ): CapsuleSettings {
   const src = incoming && typeof incoming === 'object' ? incoming : {};
   const shortcuts = Array.isArray(src.shortcuts)
-    ? Array.from(new Set(src.shortcuts.map((s) => String(s || '').trim().toLowerCase()).filter((s) => ALLOWED_CAPSULE_SHORTCUTS.has(s)))).slice(0, 6)
+    ? Array.from(
+        new Set(
+          src.shortcuts
+            .map((s) => normalizeCapsuleShortcut(s))
+            .filter((s) => ALLOWED_CAPSULE_SHORTCUTS.has(s)),
+        ),
+      ).slice(0, 6)
     : current.shortcuts;
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : current.enabled,

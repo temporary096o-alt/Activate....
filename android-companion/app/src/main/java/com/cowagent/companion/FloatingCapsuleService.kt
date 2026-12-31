@@ -13,6 +13,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
@@ -32,9 +33,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -48,6 +52,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 class FloatingCapsuleService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -57,11 +63,21 @@ class FloatingCapsuleService : Service() {
     private lateinit var windowManager: WindowManager
 
     private var capsuleView: View? = null
+    private var capsuleIcon: ImageView? = null
+    private var capsuleCallLabel: TextView? = null
+    private var arcMenuView: View? = null
     private var panelView: View? = null
+
     private var capsuleParams: WindowManager.LayoutParams? = null
+    private var arcMenuParams: WindowManager.LayoutParams? = null
     private var panelParams: WindowManager.LayoutParams? = null
+
+    private var isArcOpen = false
     private var isExpanded = false
+    private var isHiddenByUser = false
+    private var isHiddenForFullscreen = false
     private var isEdgeHidden = false
+
     private var cachedModels: List<String> = listOf(
         "gemini-3.5-flash-lite",
         "gemini-3-flash-preview",
@@ -72,12 +88,11 @@ class FloatingCapsuleService : Service() {
     private var cachedSync: SyncStateResult? = null
     private var speechRecognizer: SpeechRecognizer? = null
 
-    private var capsuleLabel: TextView? = null
     private val autoHideRunnable = Runnable { applyEdgeAutoHide() }
     private val pollRunnable = object : Runnable {
         override fun run() {
             val hasCall = cachedSync?.activeCalls?.isNotEmpty() == true
-            if (isExpanded || hasCall) {
+            if (isExpanded || isArcOpen || hasCall) {
                 refreshSyncState()
             }
             handler.postDelayed(this, if (hasCall) CALL_POLL_INTERVAL_MS else POLL_INTERVAL_MS)
@@ -95,12 +110,63 @@ class FloatingCapsuleService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                isHiddenByUser = false
                 removeOverlays()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_HIDE -> {
+                if (!startForegroundCompat(buildNotification(hidden = true))) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                isRunning = true
+                isHiddenByUser = true
+                closeArcMenu()
+                closePanel()
+                capsuleView?.visibility = View.GONE
+                updateNotification(hidden = true)
+            }
+            ACTION_SHOW -> {
+                if (!Settings.canDrawOverlays(this)) {
+                    stopWithPermissionNotice()
+                    return START_NOT_STICKY
+                }
+                if (!startForegroundCompat(buildNotification(hidden = false))) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                isRunning = true
+                isHiddenByUser = false
+                showCapsuleIfNeeded()
+                capsuleView?.visibility = View.VISIBLE
+                applyConfigToCapsule()
+                updateNotification(hidden = false)
+                refreshSyncState()
+            }
+            ACTION_OPEN_ARC -> {
+                if (!Settings.canDrawOverlays(this)) {
+                    stopWithPermissionNotice()
+                    return START_NOT_STICKY
+                }
+                if (!startForegroundCompat(buildNotification(hidden = false))) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                isRunning = true
+                isHiddenByUser = false
+                showCapsuleIfNeeded()
+                capsuleView?.visibility = View.VISIBLE
+                applyConfigToCapsule()
+                updateNotification(hidden = false)
+                openArcMenu()
+            }
             ACTION_REFRESH -> {
+                if (!Settings.canDrawOverlays(this)) {
+                    stopWithPermissionNotice()
+                    return START_NOT_STICKY
+                }
                 if (capsuleView != null) {
                     applyConfigToCapsule()
                     refreshSyncState()
@@ -108,24 +174,27 @@ class FloatingCapsuleService : Service() {
             }
             ACTION_RESET_POS -> {
                 prefs.restoreDefaultPosition()
+                isHiddenByUser = false
+                capsuleView?.visibility = View.VISIBLE
                 applyConfigToCapsule()
+                updateNotification(hidden = false)
             }
             else -> {
                 if (!Settings.canDrawOverlays(this)) {
-                    Log.w(TAG, "Overlay permission not granted; stopping FloatingCapsuleService")
-                    Toast.makeText(this, "Grant 'Display over other apps' permission for CowAgent Companion.", Toast.LENGTH_LONG).show()
-                    isRunning = false
-                    stopSelf()
+                    stopWithPermissionNotice()
                     return START_NOT_STICKY
                 }
-                if (!startForegroundCompat(buildNotification())) {
+                if (!startForegroundCompat(buildNotification(hidden = false))) {
                     isRunning = false
                     stopSelf()
                     return START_NOT_STICKY
                 }
                 isRunning = true
+                isHiddenByUser = false
                 showCapsuleIfNeeded()
+                capsuleView?.visibility = View.VISIBLE
                 applyConfigToCapsule()
+                updateNotification(hidden = false)
                 refreshSyncState()
                 handler.removeCallbacks(pollRunnable)
                 handler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
@@ -134,12 +203,31 @@ class FloatingCapsuleService : Service() {
         return START_STICKY
     }
 
+    private fun stopWithPermissionNotice() {
+        Log.w(TAG, "Overlay permission not granted; stopping FloatingCapsuleService")
+        Toast.makeText(
+            this,
+            "Grant 'Display over other apps' permission in Settings to float CowAgent everywhere.",
+            Toast.LENGTH_LONG,
+        ).show()
+        isRunning = false
+        removeOverlays()
+        stopSelf()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        val cfg = prefs.loadConfig()
+        val isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        isHiddenForFullscreen = cfg.hideInFullscreen && isLandscape
         applyConfigToCapsule()
+        if (isArcOpen) {
+            closeArcMenu()
+            if (!isHiddenForFullscreen && !isHiddenByUser) openArcMenu()
+        }
         if (isExpanded) {
             closePanel()
-            openPanel()
+            if (!isHiddenForFullscreen && !isHiddenByUser) openPanel(PanelMode.TYPE)
         }
     }
 
@@ -225,30 +313,48 @@ class FloatingCapsuleService : Service() {
     private fun showCapsuleIfNeeded() {
         if (capsuleView != null) return
         val cfg = prefs.loadConfig()
-        val width = (dp(56) * cfg.cardSize).toInt()
-        val height = (dp(56) * cfg.cardSize).toInt()
+        val width = (dp(52) * cfg.cardSize).toInt().coerceIn(dp(40), dp(72))
+        val height = (dp(44) * cfg.cardSize).toInt().coerceIn(dp(34), dp(60))
         val bounds = safeBounds()
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#111827"))
-                setStroke(dp(2), Color.parseColor("#22C55E"))
-            }
+        val root = FrameLayout(this).apply {
+            background = capsuleBackground(hasActiveCall = false, heightPx = height)
             elevation = dp(10).toFloat()
-            alpha = cfg.idleOpacity.coerceIn(0.4f, 1.0f)
+            alpha = cfg.idleOpacity.coerceIn(0.25f, 1.0f)
         }
 
-        val dot = TextView(this).apply {
-            text = "C"
-            setTextColor(Color.parseColor("#4ADE80"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f * cfg.cardSize)
+        val icon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_capsule_eyes)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            val p = (dp(11) * cfg.cardSize).toInt()
+            setPadding(p, p, p, p)
+        }
+        capsuleIcon = icon
+        root.addView(
+            icon,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            ),
+        )
+
+        val callLabel = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f * cfg.cardSize)
+            setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
         }
-        capsuleLabel = dot
-        root.addView(dot)
+        capsuleCallLabel = callLabel
+        root.addView(
+            callLabel,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            ),
+        )
 
         val params = WindowManager.LayoutParams(
             width,
@@ -275,7 +381,7 @@ class FloatingCapsuleService : Service() {
                 MotionEvent.ACTION_DOWN -> {
                     handler.removeCallbacks(autoHideRunnable)
                     isEdgeHidden = false
-                    root.alpha = 1.0f
+                    root.animate().alpha(1.0f).setDuration(100L).start()
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startX = params.x
@@ -286,7 +392,10 @@ class FloatingCapsuleService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - downRawX).toInt()
                     val dy = (event.rawY - downRawY).toInt()
-                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) dragging = true
+                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                        dragging = true
+                        if (isArcOpen) closeArcMenu()
+                    }
                     params.x = clampX(startX + dx, params.width)
                     params.y = clampY(startY + dy, params.height)
                     runCatching { windowManager.updateViewLayout(root, params) }
@@ -294,7 +403,13 @@ class FloatingCapsuleService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!dragging) {
-                        toggleExpandedPanel()
+                        if (isExpanded) {
+                            closePanel()
+                        } else if (isArcOpen) {
+                            closeArcMenu()
+                        } else {
+                            openArcMenu()
+                        }
                     } else {
                         snapToNearestEdge(params)
                     }
@@ -310,6 +425,9 @@ class FloatingCapsuleService : Service() {
             capsuleView = root
             capsuleParams = params
             scheduleAutoHide()
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Overlay permission revoked", e)
+            stopWithPermissionNotice()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to add floating capsule overlay view", e)
             capsuleView = null
@@ -322,12 +440,25 @@ class FloatingCapsuleService : Service() {
         }
     }
 
+    private fun capsuleBackground(hasActiveCall: Boolean, heightPx: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = (heightPx / 2f)
+            if (hasActiveCall) {
+                setColor(Color.parseColor("#166534"))
+                setStroke(dp(2), Color.parseColor("#4ADE80"))
+            } else {
+                setColor(Color.parseColor("#111113"))
+                setStroke(dp(1), Color.parseColor("#3F3F46"))
+            }
+        }
+
     private fun snapToNearestEdge(params: WindowManager.LayoutParams) {
         val bounds = safeBounds()
         val maxW = (bounds.width() - params.width).coerceAtLeast(1)
         val maxH = (bounds.height() - params.height).coerceAtLeast(1)
         val snapRight = params.x + params.width / 2 >= bounds.width() / 2
-        params.x = if (snapRight) maxW else 0
+        params.x = if (snapRight) maxW else dp(4)
         params.y = clampY(params.y, params.height)
         capsuleView?.let { runCatching { windowManager.updateViewLayout(it, params) } }
 
@@ -342,7 +473,7 @@ class FloatingCapsuleService : Service() {
     private fun scheduleAutoHide() {
         handler.removeCallbacks(autoHideRunnable)
         val cfg = prefs.loadConfig()
-        if (cfg.autoHideEdge && !isExpanded) {
+        if (cfg.autoHideEdge && !isExpanded && !isArcOpen && !isHiddenByUser && !isHiddenForFullscreen) {
             handler.postDelayed(autoHideRunnable, AUTO_HIDE_DELAY_MS)
         }
     }
@@ -351,12 +482,12 @@ class FloatingCapsuleService : Service() {
         val view = capsuleView ?: return
         val params = capsuleParams ?: return
         val cfg = prefs.loadConfig()
-        if (!cfg.autoHideEdge || isExpanded) return
+        if (!cfg.autoHideEdge || isExpanded || isArcOpen || isHiddenByUser || isHiddenForFullscreen) return
         val bounds = safeBounds()
-        val tuck = (params.width * 0.20f).toInt()
+        val tuck = (params.width * 0.28f).toInt()
         val isRight = params.x + params.width / 2 >= bounds.width() / 2
         params.x = if (isRight) (bounds.width() - params.width + tuck) else -tuck
-        view.alpha = cfg.idleOpacity.coerceIn(0.45f, 1.0f)
+        view.animate().alpha(cfg.idleOpacity.coerceIn(0.25f, 1.0f)).setDuration(180L).start()
         isEdgeHidden = true
         runCatching { windowManager.updateViewLayout(view, params) }
     }
@@ -366,72 +497,358 @@ class FloatingCapsuleService : Service() {
         val params = capsuleParams ?: return
         val cfg = prefs.loadConfig()
         val bounds = safeBounds()
-        val size = (dp(56) * cfg.cardSize).toInt()
-        params.width = size
-        params.height = size
-        params.x = clampX(((bounds.width() - size) * cfg.lastXRatio).toInt(), size)
-        params.y = clampY((bounds.top + (bounds.height() - size) * cfg.lastYRatio).toInt(), size)
-        view.alpha = if (isExpanded) 1.0f else cfg.idleOpacity.coerceIn(0.4f, 1.0f)
+        val width = (dp(52) * cfg.cardSize).toInt().coerceIn(dp(40), dp(72))
+        val height = (dp(44) * cfg.cardSize).toInt().coerceIn(dp(34), dp(60))
+        params.width = width
+        params.height = height
+        params.x = clampX(((bounds.width() - width) * cfg.lastXRatio).toInt(), width)
+        params.y = clampY((bounds.top + (bounds.height() - height) * cfg.lastYRatio).toInt(), height)
+        val shouldHide = !cfg.enabled || isHiddenByUser || isHiddenForFullscreen
+        view.visibility = if (shouldHide) View.GONE else View.VISIBLE
+        view.alpha = if (isArcOpen || isExpanded) 1.0f else cfg.idleOpacity.coerceIn(0.25f, 1.0f)
+        view.background = capsuleBackground(cachedSync?.activeCalls?.isNotEmpty() == true, height)
+        val p = (dp(11) * cfg.cardSize).toInt()
+        capsuleIcon?.setPadding(p, p, p, p)
         runCatching { windowManager.updateViewLayout(view, params) }
         scheduleAutoHide()
     }
 
-    private fun toggleExpandedPanel() {
-        if (isExpanded) {
-            closePanel()
-        } else {
-            openPanel()
+    // -------------------------------------------------------------------------
+    // Radial / Curved Arc Menu (matches Screenshot 2)
+    // -------------------------------------------------------------------------
+
+    private data class ArcAction(
+        val key: String,
+        val label: String,
+        val iconRes: Int,
+        val bgHex: String,
+        val iconTintHex: String? = null,
+    )
+
+    private fun resolveArcActions(cfg: CapsuleConfig): List<ArcAction> {
+        val catalog = mapOf(
+            "ask_screen" to ArcAction("ask_screen", "Ask about this screen", R.drawable.ic_arc_screen, "#3B82F6"),
+            "voice" to ArcAction("voice", "Talk", R.drawable.ic_arc_mic, "#1E1E22"),
+            "ask" to ArcAction("ask", "Type", R.drawable.ic_arc_keyboard, "#1E1E22"),
+            "tasks" to ArcAction("tasks", "Saved tasks", R.drawable.ic_arc_star, "#1E1E22"),
+            "hide" to ArcAction("hide", "Hide", R.drawable.ic_arc_eye_off, "#1E1E22", "#A1A1AA"),
+            "speed" to ArcAction("speed", "Speed mode", R.drawable.ic_arc_grid, "#1E1E22"),
+            "models" to ArcAction("models", "Models", R.drawable.ic_arc_display, "#1E1E22"),
+            "mcp" to ArcAction("mcp", "Reconnect MCP", R.drawable.ic_arc_dots, "#1E1E22"),
+            "history" to ArcAction("history", "Tasks history", R.drawable.ic_arc_star, "#1E1E22"),
+        )
+        val list = cfg.shortcuts.mapNotNull { catalog[CapsulePrefs.normalizeShortcut(it)] }.toMutableList()
+        if (list.isEmpty()) {
+            return CapsulePrefs.DEFAULT_ARC_SHORTCUTS.mapNotNull { catalog[it] }
+        }
+        // Keep the Hide action accessible at the end if the user enabled fewer than 6 shortcuts
+        if (list.none { it.key == "hide" }) {
+            catalog["hide"]?.let { list.add(it) }
+        }
+        return list.take(6)
+    }
+
+    private fun closeArcMenu() {
+        arcMenuView?.let { runCatching { windowManager.removeView(it) } }
+        arcMenuView = null
+        arcMenuParams = null
+        isArcOpen = false
+        val cfg = prefs.loadConfig()
+        capsuleView?.animate()?.alpha(cfg.idleOpacity.coerceIn(0.25f, 1.0f))?.setDuration(140L)?.start()
+        scheduleAutoHide()
+    }
+
+    private fun openArcMenu() {
+        closePanel()
+        closeArcMenu()
+        val capParams = capsuleParams ?: return
+        val cfg = prefs.loadConfig()
+        val bounds = safeBounds()
+
+        // Ensure capsule is fully visible and not tucked while arc is open
+        if (isEdgeHidden) {
+            isEdgeHidden = false
+            snapToNearestEdge(capParams)
+        }
+        capsuleView?.alpha = 1.0f
+
+        val actions = resolveArcActions(cfg)
+        val capsuleCenterX = capParams.x + capParams.width / 2f
+        val capsuleCenterY = capParams.y + capParams.height / 2f
+        val dockRight = capsuleCenterX >= bounds.width() / 2f
+
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener { closeArcMenu() }
+        }
+
+        val scale = cfg.cardSize.coerceIn(0.85f, 1.2f)
+        val radiusPx = (dp(122) * scale)
+        val count = actions.size
+        // Fan cleanly from top to bottom along a smooth vertical arc around the docked capsule
+        val anglesDeg: List<Double> = when {
+            count <= 1 -> listOf(0.0)
+            count == 5 -> if (dockRight) listOf(-108.0, -144.0, 180.0, 144.0, 108.0) else listOf(-72.0, -36.0, 0.0, 36.0, 72.0)
+            else -> {
+                val startDeg = if (dockRight) -106.0 else -74.0
+                val endDeg = if (dockRight) 106.0 else 74.0
+                val span = if (dockRight) 360.0 - 212.0 else (endDeg - startDeg)
+                List(count) { i ->
+                    val frac = i.toDouble() / (count - 1).coerceAtLeast(1)
+                    if (dockRight) {
+                        val a = -106.0 - frac * span
+                        a
+                    } else {
+                        startDeg + frac * span
+                    }
+                }
+            }
+        }
+
+        val itemWidthEstimate = (dp(215) * scale).toInt()
+        val circleSize = (dp(48) * scale).toInt()
+
+        actions.forEachIndexed { idx, action ->
+            val rad = Math.toRadians(anglesDeg[idx])
+            val offsetX = (cos(rad) * radiusPx).toFloat()
+            val offsetY = (sin(rad) * radiusPx).toFloat()
+            // Slightly adjust radii for top/bottom symmetry like Screenshot 2
+            val targetCircleCenterX = capsuleCenterX + offsetX
+            val targetCircleCenterY = (capsuleCenterY + offsetY)
+                .coerceIn((bounds.top + circleSize).toFloat(), (bounds.bottom - circleSize).toFloat())
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                alpha = 0f
+                scaleX = 0.72f
+                scaleY = 0.72f
+                setOnClickListener {
+                    closeArcMenu()
+                    handleArcAction(action.key)
+                }
+            }
+
+            val iconCircle = FrameLayout(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(action.bgHex))
+                    if (action.bgHex != "#3B82F6") {
+                        setStroke(dp(1), Color.parseColor("#3F3F46"))
+                    }
+                }
+                elevation = dp(8).toFloat()
+            }
+            val iconView = ImageView(this).apply {
+                setImageResource(action.iconRes)
+                if (action.iconTintHex != null) {
+                    setColorFilter(Color.parseColor(action.iconTintHex))
+                }
+            }
+            val iconPad = (dp(12) * scale).toInt()
+            iconCircle.addView(
+                iconView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER,
+                ).apply {
+                    setMargins(iconPad, iconPad, iconPad, iconPad)
+                },
+            )
+
+            val labelPill = TextView(this).apply {
+                text = action.label
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 1
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(18).toFloat()
+                    setColor(Color.parseColor("#E6141416"))
+                    setStroke(dp(1), Color.parseColor("#2E2E32"))
+                }
+                elevation = dp(6).toFloat()
+            }
+
+            val labelLp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                if (dockRight) marginEnd = dp(10) else marginStart = dp(10)
+            }
+            val circleLp = LinearLayout.LayoutParams(circleSize, circleSize)
+
+            if (dockRight) {
+                row.addView(labelPill, labelLp)
+                row.addView(iconCircle, circleLp)
+            } else {
+                row.addView(iconCircle, circleLp)
+                row.addView(labelPill, labelLp)
+            }
+
+            row.measure(
+                View.MeasureSpec.makeMeasureSpec(itemWidthEstimate, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(circleSize + dp(8), View.MeasureSpec.AT_MOST),
+            )
+            val measuredW = row.measuredWidth.coerceAtLeast(circleSize)
+            val measuredH = row.measuredHeight.coerceAtLeast(circleSize)
+
+            val rawLeft = if (dockRight) {
+                (targetCircleCenterX + circleSize / 2f - measuredW).toInt()
+            } else {
+                (targetCircleCenterX - circleSize / 2f).toInt()
+            }
+            val clampedLeft = rawLeft.coerceIn(dp(8), (bounds.width() - measuredW - dp(8)).coerceAtLeast(dp(8)))
+            val clampedTop = (targetCircleCenterY - measuredH / 2f).toInt()
+                .coerceIn(bounds.top + dp(12), (bounds.bottom - measuredH - dp(12)).coerceAtLeast(bounds.top + dp(12)))
+
+            val lp = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ).apply {
+                leftMargin = clampedLeft
+                topMargin = clampedTop
+            }
+            container.addView(row, lp)
+
+            row.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setStartDelay((idx * 28).toLong())
+                .setDuration(190L)
+                .setInterpolator(OvershootInterpolator(1.15f))
+                .start()
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }
+
+        try {
+            windowManager.addView(container, params)
+            arcMenuView = container
+            arcMenuParams = params
+            isArcOpen = true
+            handler.removeCallbacks(autoHideRunnable)
+            refreshSyncState()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open radial arc menu", e)
+            openPanel(PanelMode.TYPE)
         }
     }
+
+    private fun handleArcAction(key: String) {
+        when (CapsulePrefs.normalizeShortcut(key)) {
+            "ask_screen" -> openPanel(PanelMode.ASK_SCREEN)
+            "voice" -> openPanel(PanelMode.TALK)
+            "ask" -> openPanel(PanelMode.TYPE)
+            "tasks", "history" -> openPanel(PanelMode.TASKS)
+            "hide" -> {
+                isHiddenByUser = true
+                closeArcMenu()
+                closePanel()
+                capsuleView?.visibility = View.GONE
+                updateNotification(hidden = true)
+                Toast.makeText(
+                    this,
+                    "Capsule hidden. Tap 'Show Capsule' in notification or Quick Settings tile to bring it back.",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            "mcp" -> {
+                openPanel(PanelMode.TYPE)
+                scope.launch {
+                    client.reconnectMcp()
+                        .onSuccess {
+                            Toast.makeText(this@FloatingCapsuleService, "MCP reconnect requested.", Toast.LENGTH_SHORT).show()
+                            refreshSyncState()
+                        }
+                        .onFailure {
+                            Toast.makeText(this@FloatingCapsuleService, "MCP reconnect failed: ${it.message}", Toast.LENGTH_SHORT).show()
+                        }
+                }
+            }
+            else -> openPanel(PanelMode.TYPE)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Expanded Command Card (Type / Talk / Ask about this screen / Saved tasks)
+    // -------------------------------------------------------------------------
+
+    private enum class PanelMode { TYPE, TALK, ASK_SCREEN, TASKS }
 
     private fun closePanel() {
         panelView?.let { runCatching { windowManager.removeView(it) } }
         panelView = null
         panelParams = null
         isExpanded = false
+        val cfg = prefs.loadConfig()
+        capsuleView?.animate()?.alpha(cfg.idleOpacity.coerceIn(0.25f, 1.0f))?.setDuration(140L)?.start()
         scheduleAutoHide()
     }
 
-    private fun openPanel() {
+    private fun openPanel(mode: PanelMode) {
+        closeArcMenu()
         closePanel()
         val cfg = prefs.loadConfig()
-        val width = (screenWidth() * 0.90f).toInt().coerceAtMost((dp(360) * cfg.cardSize).toInt())
+        val width = (screenWidth() * 0.92f).toInt().coerceAtMost((dp(360) * cfg.cardSize).toInt())
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
-                setColor(Color.parseColor("#161B22"))
-                setStroke(dp(1), Color.parseColor("#2D3643"))
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.parseColor("#18181B"))
+                setStroke(dp(1), Color.parseColor("#2E2E32"))
             }
-            elevation = dp(14).toFloat()
+            elevation = dp(16).toFloat()
         }
 
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        val titleText = when (mode) {
+            PanelMode.ASK_SCREEN -> "Ask about this screen"
+            PanelMode.TALK -> "Talk to CowAgent"
+            PanelMode.TASKS -> "Saved & Active Tasks"
+            PanelMode.TYPE -> "CowAgent"
+        }
         val title = TextView(this).apply {
-            text = "CowAgent"
-            setTextColor(Color.parseColor("#F3F6FA"))
+            text = titleText
+            setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val mcpBadge = TextView(this).apply {
             val connected = cachedSync?.androidMcpConnected == true
             text = if (connected) "Android Live" else "MCP Offline"
             setTextColor(Color.parseColor(if (connected) "#22C55E" else "#F59E0B"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setPadding(dp(8), dp(3), dp(8), dp(3))
             background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
+                cornerRadius = dp(10).toFloat()
                 setColor(Color.parseColor(if (connected) "#163523" else "#332611"))
             }
         }
         val closeBtn = Button(this).apply {
-            text = "X"
-            setTextColor(Color.parseColor("#9AA6B5"))
+            text = "✕"
+            setTextColor(Color.parseColor("#A1A1AA"))
             setBackgroundColor(Color.TRANSPARENT)
             setOnClickListener { closePanel() }
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(36))
@@ -441,131 +858,133 @@ class FloatingCapsuleService : Service() {
         headerRow.addView(closeBtn)
         card.addView(headerRow)
 
-        // Speed selector row
-        val speedLabel = TextView(this).apply {
-            text = "Execution Speed"
-            setTextColor(Color.parseColor("#9AA6B5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(0, dp(10), 0, dp(4))
-        }
-        card.addView(speedLabel)
-
-        val speedRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val speeds = listOf("fast" to "Fast", "standard" to "Standard", "human_like" to "Human-like")
-        speeds.forEach { (mode, label) ->
-            val selected = cfg.executionSpeed == mode
-            val btn = Button(this).apply {
-                text = label
-                isAllCaps = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setTextColor(Color.parseColor(if (selected) "#0E1117" else "#F3F6FA"))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(8).toFloat()
-                    setColor(Color.parseColor(if (selected) "#22C55E" else "#1F2630"))
-                }
-                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
-                    marginEnd = dp(4)
-                }
-                setOnClickListener {
-                    val next = prefs.loadConfig().copy(executionSpeed = mode)
-                    prefs.saveConfig(next)
-                    scope.launch { client.pushPreferences(next) }
-                    openPanel()
-                }
-            }
-            speedRow.addView(btn)
-        }
-        card.addView(speedRow)
-
-        // Model selector
-        val modelSpinner = Spinner(this).apply {
-            val items = cachedModels.ifEmpty { listOf(cfg.activeModel) }
-            adapter = ArrayAdapter(this@FloatingCapsuleService, android.R.layout.simple_spinner_dropdown_item, items)
-            val idx = items.indexOf(cfg.activeModel).coerceAtLeast(0)
-            setSelection(idx)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(8)
-            }
-        }
-        card.addView(modelSpinner)
-
-        // Ask CowAgent input + voice + send
         val promptInput = EditText(this).apply {
-            hint = "Ask CowAgent to run an action..."
-            setHintTextColor(Color.parseColor("#6B7280"))
-            setTextColor(Color.parseColor("#F3F6FA"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            hint = when (mode) {
+                PanelMode.ASK_SCREEN -> "What would you like to know about this screen?"
+                PanelMode.TALK -> "Listening or type here..."
+                else -> "Ask CowAgent to run an action..."
+            }
+            setHintTextColor(Color.parseColor("#71717A"))
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             maxLines = 3
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
-                setColor(Color.parseColor("#0E1117"))
-                setStroke(dp(1), Color.parseColor("#2D3643"))
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#0D0D0F"))
+                setStroke(dp(1), Color.parseColor("#2E2E32"))
             }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(8)
+                topMargin = dp(10)
             }
         }
-        card.addView(promptInput)
 
         val replyView = TextView(this).apply {
-            text = "Ready. Active model: ${cfg.activeModel}"
-            setTextColor(Color.parseColor("#9AA6B5"))
+            text = "Ready · Active model: ${cfg.activeModel}"
+            setTextColor(Color.parseColor("#A1A1AA"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            maxLines = 5
+            maxLines = 6
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(8), 0, dp(6))
         }
 
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val modelSpinner = Spinner(this).apply {
+            val items = cachedModels.ifEmpty { listOf(cfg.activeModel) }
+            adapter = ArrayAdapter(this@FloatingCapsuleService, android.R.layout.simple_spinner_dropdown_item, items)
+            setSelection(items.indexOf(cfg.activeModel).coerceAtLeast(0))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
             }
         }
-        val voiceBtn = Button(this).apply {
-            text = "Voice"
-            isAllCaps = false
-            setTextColor(Color.parseColor("#F3F6FA"))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
-                setColor(Color.parseColor("#1F2630"))
-            }
-            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) }
-            setOnClickListener { startVoiceCapture(promptInput, replyView) }
-        }
-        val sendBtn = Button(this).apply {
-            text = "Run"
-            isAllCaps = false
-            setTextColor(Color.parseColor("#0E1117"))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
-                setColor(Color.parseColor("#22C55E"))
-            }
-            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1.4f)
-            setOnClickListener {
-                val prompt = promptInput.text.toString().trim()
-                if (prompt.isEmpty()) return@setOnClickListener
-                val selectedModel = modelSpinner.selectedItem?.toString() ?: cfg.activeModel
-                val updated = prefs.loadConfig().copy(activeModel = selectedModel)
-                prefs.saveConfig(updated)
-                replyView.text = "Running on $selectedModel..."
-                scope.launch {
-                    client.pushPreferences(updated)
-                    val res = client.sendQuickMessage(prompt, selectedModel, updated.executionSpeed)
-                    res.onSuccess { reply ->
-                        promptInput.setText("")
-                        replyView.text = reply
-                    }.onFailure { err ->
-                        replyView.text = "Error: ${err.message}"
-                    }
+
+        if (mode != PanelMode.TASKS) {
+            // Speed selector row
+            val speedRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(10)
                 }
             }
+            listOf("fast" to "Fast", "standard" to "Standard", "human_like" to "Human-like").forEach { (sMode, label) ->
+                val selected = cfg.executionSpeed == sMode
+                speedRow.addView(Button(this).apply {
+                    text = label
+                    isAllCaps = false
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextColor(Color.parseColor(if (selected) "#000000" else "#E4E4E7"))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(10).toFloat()
+                        setColor(Color.parseColor(if (selected) "#FFFFFF" else "#27272A"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(4) }
+                    setOnClickListener {
+                        val next = prefs.loadConfig().copy(executionSpeed = sMode)
+                        prefs.saveConfig(next)
+                        scope.launch { client.pushPreferences(next) }
+                        openPanel(mode)
+                    }
+                })
+            }
+            card.addView(speedRow)
+            card.addView(modelSpinner)
+            card.addView(promptInput)
+
+            val actionRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(8)
+                }
+            }
+            actionRow.addView(Button(this).apply {
+                text = "Talk"
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.parseColor("#27272A"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(6) }
+                setOnClickListener { startVoiceCapture(promptInput, replyView) }
+            })
+            actionRow.addView(Button(this).apply {
+                text = if (mode == PanelMode.ASK_SCREEN) "Analyze Screen" else "Run"
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.parseColor(if (mode == PanelMode.ASK_SCREEN) "#3B82F6" else "#22C55E"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1.4f)
+                setOnClickListener {
+                    val userText = promptInput.text.toString().trim()
+                    val prompt = when {
+                        userText.isNotEmpty() && mode == PanelMode.ASK_SCREEN ->
+                            "First inspect the current Android screen with android_get_screen_state, then answer: $userText"
+                        userText.isEmpty() && mode == PanelMode.ASK_SCREEN ->
+                            "Inspect the current Android screen using android_get_screen_state and summarize what is visible plus helpful next actions."
+                        else -> userText
+                    }
+                    if (prompt.isEmpty()) return@setOnClickListener
+                    val selectedModel = modelSpinner.selectedItem?.toString() ?: cfg.activeModel
+                    val updated = prefs.loadConfig().copy(activeModel = selectedModel)
+                    prefs.saveConfig(updated)
+                    replyView.text = "Running on $selectedModel..."
+                    scope.launch {
+                        client.pushPreferences(updated)
+                        client.sendQuickMessage(prompt, selectedModel, updated.executionSpeed)
+                            .onSuccess { reply ->
+                                promptInput.setText("")
+                                replyView.text = reply
+                            }
+                            .onFailure { err ->
+                                replyView.text = "Error: ${err.message}"
+                            }
+                    }
+                }
+            })
+            card.addView(actionRow)
+            card.addView(replyView)
         }
-        actionRow.addView(voiceBtn)
-        actionRow.addView(sendBtn)
-        card.addView(actionRow)
-        card.addView(replyView)
 
         // Active live AI phone call controls (if any)
         val liveCall = cachedSync?.activeCalls?.firstOrNull()
@@ -574,27 +993,27 @@ class FloatingCapsuleService : Service() {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(10), dp(8), dp(10), dp(8))
                 background = GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
+                    cornerRadius = dp(12).toFloat()
                     setColor(Color.parseColor("#0F291A"))
                     setStroke(dp(1), Color.parseColor("#22C55E"))
                 }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(4)
+                    topMargin = dp(8)
                     bottomMargin = dp(6)
                 }
             }
             val mins = liveCall.durationSec / 60
             val secs = liveCall.durationSec % 60
-            val callTitle = TextView(this).apply {
+            callBox.addView(TextView(this).apply {
                 text = "Live Call · ${liveCall.recipientName} (%02d:%02d)".format(mins, secs)
                 setTextColor(Color.parseColor("#22C55E"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            }
-            val callSub = TextView(this).apply {
+            })
+            callBox.addView(TextView(this).apply {
                 text = "${liveCall.status.uppercase()} · ${liveCall.recipientPhone}"
-                setTextColor(Color.parseColor("#9AA6B5"))
+                setTextColor(Color.parseColor("#A1A1AA"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            }
+            })
             val callBtnRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -606,24 +1025,24 @@ class FloatingCapsuleService : Service() {
                     text = label
                     isAllCaps = false
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                    setTextColor(Color.parseColor("#F3F6FA"))
+                    setTextColor(Color.WHITE)
                     background = GradientDrawable().apply {
-                        cornerRadius = dp(6).toFloat()
+                        cornerRadius = dp(8).toFloat()
                         setColor(Color.parseColor(colorHex))
                     }
                     layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply { marginEnd = dp(4) }
                     setOnClickListener { onClick() }
                 }
-            callBtnRow.addView(callActionBtn(if (liveCall.muted) "Unmute" else "Mute", "#1F2630") {
+            callBtnRow.addView(callActionBtn(if (liveCall.muted) "Unmute" else "Mute", "#27272A") {
                 scope.launch {
                     client.controlCall(liveCall.id, if (liveCall.muted) "unmute" else "mute")
                     refreshSyncState()
                 }
             })
-            callBtnRow.addView(callActionBtn("Interrupt", "#334155") {
+            callBtnRow.addView(callActionBtn("Interrupt", "#3F3F46") {
                 scope.launch { client.interruptCall(liveCall.id) }
             })
-            callBtnRow.addView(callActionBtn("Expand", "#0369A1") {
+            callBtnRow.addView(callActionBtn("Expand", "#2563EB") {
                 closePanel()
                 startActivity(Intent(this@FloatingCapsuleService, LiveCallActivity::class.java).apply {
                     putExtra(LiveCallActivity.EXTRA_CALL_ID, liveCall.id)
@@ -636,49 +1055,46 @@ class FloatingCapsuleService : Service() {
                     refreshSyncState()
                 }
             })
-            callBox.addView(callTitle)
-            callBox.addView(callSub)
             callBox.addView(callBtnRow)
             card.addView(callBox)
         }
 
-        // Active tasks section
-        val tasks = cachedSync?.activeTasks.orEmpty().take(3)
-        if (tasks.isNotEmpty()) {
-            val taskHeader = TextView(this).apply {
-                text = "Active Tasks (${tasks.size})"
-                setTextColor(Color.parseColor("#9AA6B5"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(0, dp(6), 0, dp(4))
-            }
-            card.addView(taskHeader)
+        // Saved / Active tasks list
+        val tasks = cachedSync?.activeTasks.orEmpty().take(if (mode == PanelMode.TASKS) 8 else 3)
+        if (tasks.isNotEmpty() || mode == PanelMode.TASKS) {
+            card.addView(TextView(this).apply {
+                text = if (tasks.isNotEmpty()) "Active Tasks (${tasks.size})" else "No active tasks yet"
+                setTextColor(Color.parseColor("#A1A1AA"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(0, dp(10), 0, dp(6))
+            })
             tasks.forEach { task ->
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
                     background = GradientDrawable().apply {
-                        cornerRadius = dp(8).toFloat()
-                        setColor(Color.parseColor("#1F2630"))
+                        cornerRadius = dp(10).toFloat()
+                        setColor(Color.parseColor("#27272A"))
                     }
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(4)
+                        bottomMargin = dp(6)
                     }
                 }
-                val info = TextView(this).apply {
+                row.addView(TextView(this).apply {
                     text = "${task.title} (${task.status})"
-                    setTextColor(Color.parseColor("#F3F6FA"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
+                })
                 val action = if (task.status == "running") "pause" else "resume"
-                val toggleBtn = Button(this).apply {
+                row.addView(Button(this).apply {
                     text = if (action == "pause") "Pause" else "Resume"
                     isAllCaps = false
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                    setTextColor(Color.parseColor("#F3F6FA"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    setTextColor(Color.WHITE)
                     setBackgroundColor(Color.TRANSPARENT)
                     setOnClickListener {
                         scope.launch {
@@ -686,11 +1102,11 @@ class FloatingCapsuleService : Service() {
                             refreshSyncState()
                         }
                     }
-                }
-                val stopBtn = Button(this).apply {
+                })
+                row.addView(Button(this).apply {
                     text = "Stop"
                     isAllCaps = false
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                     setTextColor(Color.parseColor("#EF4444"))
                     setBackgroundColor(Color.TRANSPARENT)
                     setOnClickListener {
@@ -699,26 +1115,22 @@ class FloatingCapsuleService : Service() {
                             refreshSyncState()
                         }
                     }
-                }
-                row.addView(info)
-                row.addView(toggleBtn)
-                row.addView(stopBtn)
+                })
                 card.addView(row)
             }
         }
 
-        // Bottom settings + MCP reconnect links
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
             }
         }
-        val settingsBtn = Button(this).apply {
+        footer.addView(Button(this).apply {
             text = "Settings"
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(Color.parseColor("#9AA6B5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.parseColor("#A1A1AA"))
             setBackgroundColor(Color.TRANSPARENT)
             setOnClickListener {
                 closePanel()
@@ -727,12 +1139,12 @@ class FloatingCapsuleService : Service() {
                 })
             }
             layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
-        }
-        val reconnectBtn = Button(this).apply {
+        })
+        footer.addView(Button(this).apply {
             text = "Reconnect MCP"
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.parseColor("#3B82F6"))
             setBackgroundColor(Color.TRANSPARENT)
             setOnClickListener {
                 replyView.text = "Reconnecting MCP..."
@@ -746,9 +1158,7 @@ class FloatingCapsuleService : Service() {
                 }
             }
             layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
-        }
-        footer.addView(settingsBtn)
-        footer.addView(reconnectBtn)
+        })
         card.addView(footer)
 
         val scroll = ScrollView(this).apply {
@@ -773,7 +1183,7 @@ class FloatingCapsuleService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.CENTER
-            dimAmount = 0.35f
+            dimAmount = 0.40f
             @Suppress("DEPRECATION")
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
@@ -783,8 +1193,26 @@ class FloatingCapsuleService : Service() {
             panelView = scroll
             panelParams = params
             isExpanded = true
+            capsuleView?.alpha = 1.0f
             handler.removeCallbacks(autoHideRunnable)
             refreshSyncState()
+
+            if (mode == PanelMode.TALK) {
+                handler.postDelayed({ startVoiceCapture(promptInput, replyView) }, 160L)
+            } else if (mode == PanelMode.ASK_SCREEN && prefs.backendUrl.isNotEmpty()) {
+                replyView.text = "Inspecting current screen via CowAgent..."
+                scope.launch {
+                    client.sendQuickMessage(
+                        "Inspect the current Android screen using android_get_screen_state and summarize what is visible plus helpful next actions.",
+                        cfg.activeModel,
+                        cfg.executionSpeed,
+                    ).onSuccess { reply ->
+                        replyView.text = reply
+                    }.onFailure { err ->
+                        replyView.text = "Screen query error: ${err.message}"
+                    }
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to open expanded capsule panel", e)
             panelView = null
@@ -850,30 +1278,26 @@ class FloatingCapsuleService : Service() {
     }
 
     private fun updateCapsuleCallBadge(activeCall: ActiveCallSummary?) {
-        val label = capsuleLabel ?: return
         val root = capsuleView ?: return
+        val icon = capsuleIcon ?: return
+        val label = capsuleCallLabel ?: return
+        val heightPx = capsuleParams?.height ?: dp(44)
         if (activeCall != null) {
             val mins = activeCall.durationSec / 60
             val secs = activeCall.durationSec % 60
+            icon.visibility = View.GONE
+            label.visibility = View.VISIBLE
             label.text = "%d:%02d".format(mins, secs)
-            label.setTextColor(Color.parseColor("#FFFFFF"))
-            root.background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#166534"))
-                setStroke(dp(2), Color.parseColor("#4ADE80"))
-            }
+            root.background = capsuleBackground(hasActiveCall = true, heightPx = heightPx)
         } else {
-            label.text = "C"
-            label.setTextColor(Color.parseColor("#22C55E"))
-            root.background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#161B22"))
-                setStroke(dp(2), Color.parseColor("#22C55E"))
-            }
+            label.visibility = View.GONE
+            icon.visibility = View.VISIBLE
+            root.background = capsuleBackground(hasActiveCall = false, heightPx = heightPx)
         }
     }
 
     private fun removeOverlays() {
+        closeArcMenu()
         closePanel()
         capsuleView?.let { runCatching { windowManager.removeView(it) } }
         capsuleView = null
@@ -894,25 +1318,29 @@ class FloatingCapsuleService : Service() {
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun updateNotification(hidden: Boolean) {
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification(hidden))
+    }
+
+    private fun buildNotification(hidden: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val stopIntent = PendingIntent.getService(
+        val toggleIntent = PendingIntent.getService(
             this,
             1,
-            Intent(this, FloatingCapsuleService::class.java).setAction(ACTION_STOP),
+            Intent(this, FloatingCapsuleService::class.java).setAction(if (hidden) ACTION_SHOW else ACTION_HIDE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_cowagent_capsule)
-            .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_body))
+            .setContentTitle(getString(if (hidden) R.string.notification_title_hidden else R.string.notification_title))
+            .setContentText(getString(if (hidden) R.string.notification_body_hidden else R.string.notification_body))
             .setContentIntent(openIntent)
-            .addAction(0, getString(R.string.action_pause), stopIntent)
+            .addAction(0, getString(if (hidden) R.string.action_show else R.string.action_pause), toggleIntent)
             .setOngoing(true)
             .setSilent(true)
             .build()
@@ -924,6 +1352,9 @@ class FloatingCapsuleService : Service() {
         var isRunning: Boolean = false
         const val ACTION_START = "com.cowagent.companion.ACTION_START"
         const val ACTION_STOP = "com.cowagent.companion.ACTION_STOP"
+        const val ACTION_SHOW = "com.cowagent.companion.ACTION_SHOW"
+        const val ACTION_HIDE = "com.cowagent.companion.ACTION_HIDE"
+        const val ACTION_OPEN_ARC = "com.cowagent.companion.ACTION_OPEN_ARC"
         const val ACTION_REFRESH = "com.cowagent.companion.ACTION_REFRESH"
         const val ACTION_RESET_POS = "com.cowagent.companion.ACTION_RESET_POS"
         private const val CHANNEL_ID = "cowagent_floating_capsule"

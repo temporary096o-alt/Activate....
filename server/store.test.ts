@@ -1018,6 +1018,11 @@ test('sanitizeCapsuleSettings clamps numeric ranges and allowlists shortcuts', (
 
   const fallbackShortcuts = sanitizeCapsuleSettings({ shortcuts: ['nope'] }, DEFAULT_CAPSULE_SETTINGS);
   assert.deepEqual(fallbackShortcuts.shortcuts, DEFAULT_CAPSULE_SETTINGS.shortcuts);
+
+  const arcShortcuts = sanitizeCapsuleSettings({
+    shortcuts: ['ask_screen', 'talk', 'type', 'saved_tasks', 'hide'],
+  });
+  assert.deepEqual(arcShortcuts.shortcuts, ['ask_screen', 'voice', 'ask', 'tasks', 'hide']);
 });
 
 test('gemini-3.8-flash and gemini-3.7-flash reject minimal thinking level and limit:0 maps to paid_required', () => {
@@ -1272,3 +1277,57 @@ test('CallingManager enforces disambiguation, DNC, explicit authorization, encry
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('floating capsule wires PWA permission gate, arc shortcuts, and Android overlay auto-start deep links', () => {
+  const root = process.cwd();
+  const chatHtml = fs.readFileSync(path.join(root, 'cowagent-web/chat.html'), 'utf-8');
+  assert.ok(chatHtml.includes('templates/modals/floating-capsule.html'));
+  assert.ok(chatHtml.includes('/assets/js/core/floating-capsule.js'));
+
+  const modalHtml = fs.readFileSync(path.join(root, 'cowagent-web/templates/modals/floating-capsule.html'), 'utf-8');
+  assert.ok(modalHtml.includes('Display over other apps'));
+  assert.ok(modalHtml.includes('Idle opacity'));
+  assert.ok(modalHtml.includes('Card size'));
+  assert.ok(modalHtml.includes('Auto-hide at screen edge'));
+  assert.ok(modalHtml.includes('Hide capsule in fullscreen'));
+  assert.ok(modalHtml.includes('Available in Quick Settings'));
+  assert.ok(modalHtml.includes('Default digital assistant'));
+
+  const capsuleJs = fs.readFileSync(path.join(root, 'cowagent-web/static/js/core/floating-capsule.js'), 'utf-8');
+  assert.ok(capsuleJs.includes('cowagent://capsule/permissions'));
+  assert.ok(capsuleJs.includes('Ask about this screen'));
+  assert.ok(capsuleJs.includes('Saved tasks'));
+  assert.ok(capsuleJs.includes('Notification.requestPermission'));
+  assert.ok(capsuleJs.includes('getUserMedia'));
+  assert.ok(capsuleJs.includes("getElementById('mic-btn')"));
+  assert.ok(!capsuleJs.includes('fa-camera-viewfinder'));
+
+  const manifest = fs.readFileSync(path.join(root, 'android-companion/app/src/main/AndroidManifest.xml'), 'utf-8');
+  assert.ok(manifest.includes('android:scheme="cowagent"'));
+  assert.ok(manifest.includes('android:host="capsule"'));
+
+  const mainKt = fs.readFileSync(
+    path.join(root, 'android-companion/app/src/main/java/com/cowagent/companion/MainActivity.kt'),
+    'utf-8',
+  );
+  assert.ok(mainKt.includes('prefs.pendingEnableAfterOverlay && Settings.canDrawOverlays(this)'));
+  assert.ok(mainKt.includes('handleDeepLinkIntent'));
+  assert.ok(mainKt.includes('FloatingCapsuleService.ACTION_START'));
+  assert.ok(mainKt.includes('isDefaultDigitalAssistant'));
+
+  const setupKt = fs.readFileSync(
+    path.join(root, 'android-companion/app/src/main/java/com/cowagent/companion/SetupActivity.kt'),
+    'utf-8',
+  );
+  assert.ok(setupKt.includes('prefs.pendingEnableAfterOverlay = true'));
+  assert.ok(setupKt.includes('prefs.pendingEnableAfterOverlay && Settings.canDrawOverlays(this)'));
+  assert.ok(setupKt.includes('FloatingCapsuleService.ACTION_START'));
+
+  const prefsKt = fs.readFileSync(
+    path.join(root, 'android-companion/app/src/main/java/com/cowagent/companion/CapsulePrefs.kt'),
+    'utf-8',
+  );
+  assert.ok(prefsKt.includes('shortcuts: List<String> = DEFAULT_ARC_SHORTCUTS'));
+  assert.ok(!prefsKt.includes('DEFAULT_ARC_SHORTCUTS_LIST'));
+});
+

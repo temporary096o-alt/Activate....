@@ -10,15 +10,15 @@ import org.json.JSONObject
 data class CapsuleConfig(
     val enabled: Boolean = true,
     val alwaysVisible: Boolean = true,
-    val idleOpacity: Float = 0.92f,
+    val idleOpacity: Float = 0.40f,
     val cardSize: Float = 1.0f,
     val autoHideEdge: Boolean = false,
     val hideInFullscreen: Boolean = true,
     val quickSettingsEnabled: Boolean = true,
     val defaultAssistantHint: Boolean = false,
-    val shortcuts: List<String> = listOf("ask", "voice", "tasks", "speed"),
-    val lastXRatio: Float = 0.94f,
-    val lastYRatio: Float = 0.58f,
+    val shortcuts: List<String> = DEFAULT_ARC_SHORTCUTS,
+    val lastXRatio: Float = 0.0f,
+    val lastYRatio: Float = 0.25f,
     val executionSpeed: String = "fast",
     val activeModel: String = "gemini-3.5-flash-lite",
 ) {
@@ -72,6 +72,12 @@ class CapsulePrefs(context: Context) {
             prefs.edit().putBoolean(KEY_SETUP_COMPLETED, value).apply()
         }
 
+    var pendingEnableAfterOverlay: Boolean
+        get() = prefs.getBoolean(KEY_PENDING_ENABLE_OVERLAY, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_PENDING_ENABLE_OVERLAY, value).apply()
+        }
+
     var backendUrl: String
         get() = (securePrefs.getString(KEY_BACKEND_URL, "") ?: "").trim().trimEnd('/')
         set(value) {
@@ -85,25 +91,26 @@ class CapsulePrefs(context: Context) {
         }
 
     fun loadConfig(): CapsuleConfig {
-        val rawShortcuts = prefs.getString(KEY_SHORTCUTS, "ask,voice,tasks,speed") ?: "ask,voice,tasks,speed"
+        val rawShortcuts = prefs.getString(KEY_SHORTCUTS, DEFAULT_ARC_SHORTCUTS.joinToString(","))
+            ?: DEFAULT_ARC_SHORTCUTS.joinToString(",")
         val shortcuts = rawShortcuts.split(",")
-            .map { it.trim().lowercase() }
+            .map { normalizeShortcut(it) }
             .filter { it in ALLOWED_SHORTCUTS }
             .distinct()
-            .ifEmpty { listOf("ask", "voice", "tasks", "speed") }
+            .ifEmpty { DEFAULT_ARC_SHORTCUTS }
 
         return CapsuleConfig(
             enabled = prefs.getBoolean(KEY_ENABLED, true),
             alwaysVisible = prefs.getBoolean(KEY_ALWAYS_VISIBLE, true),
-            idleOpacity = prefs.getFloat(KEY_IDLE_OPACITY, 0.92f).coerceIn(0.25f, 1.0f),
+            idleOpacity = prefs.getFloat(KEY_IDLE_OPACITY, 0.40f).coerceIn(0.25f, 1.0f),
             cardSize = prefs.getFloat(KEY_CARD_SIZE, 1.0f).coerceIn(0.75f, 1.35f),
             autoHideEdge = prefs.getBoolean(KEY_AUTO_HIDE_EDGE, false),
             hideInFullscreen = prefs.getBoolean(KEY_HIDE_IN_FULLSCREEN, true),
             quickSettingsEnabled = prefs.getBoolean(KEY_QUICK_SETTINGS, true),
             defaultAssistantHint = prefs.getBoolean(KEY_DEFAULT_ASSISTANT_HINT, false),
             shortcuts = shortcuts,
-            lastXRatio = prefs.getFloat(KEY_LAST_X_RATIO, 0.94f).coerceIn(0f, 1f),
-            lastYRatio = prefs.getFloat(KEY_LAST_Y_RATIO, 0.58f).coerceIn(0.05f, 0.95f),
+            lastXRatio = prefs.getFloat(KEY_LAST_X_RATIO, 0.0f).coerceIn(0f, 1f),
+            lastYRatio = prefs.getFloat(KEY_LAST_Y_RATIO, 0.25f).coerceIn(0.05f, 0.95f),
             executionSpeed = normalizeSpeed(prefs.getString(KEY_EXECUTION_SPEED, "fast")),
             activeModel = prefs.getString(KEY_ACTIVE_MODEL, "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
         )
@@ -119,7 +126,10 @@ class CapsulePrefs(context: Context) {
             .putBoolean(KEY_HIDE_IN_FULLSCREEN, cfg.hideInFullscreen)
             .putBoolean(KEY_QUICK_SETTINGS, cfg.quickSettingsEnabled)
             .putBoolean(KEY_DEFAULT_ASSISTANT_HINT, cfg.defaultAssistantHint)
-            .putString(KEY_SHORTCUTS, cfg.shortcuts.filter { it in ALLOWED_SHORTCUTS }.joinToString(","))
+            .putString(
+                KEY_SHORTCUTS,
+                cfg.shortcuts.map { normalizeShortcut(it) }.filter { it in ALLOWED_SHORTCUTS }.distinct().joinToString(","),
+            )
             .putFloat(KEY_LAST_X_RATIO, cfg.lastXRatio.coerceIn(0f, 1f))
             .putFloat(KEY_LAST_Y_RATIO, cfg.lastYRatio.coerceIn(0.05f, 0.95f))
             .putString(KEY_EXECUTION_SPEED, normalizeSpeed(cfg.executionSpeed))
@@ -137,7 +147,7 @@ class CapsulePrefs(context: Context) {
         val arr = capsuleObj?.optJSONArray("shortcuts")
         if (arr != null) {
             for (i in 0 until arr.length()) {
-                val s = arr.optString(i).trim().lowercase()
+                val s = normalizeShortcut(arr.optString(i))
                 if (s in ALLOWED_SHORTCUTS && s !in shortcuts) shortcuts.add(s)
             }
         }
@@ -165,7 +175,7 @@ class CapsulePrefs(context: Context) {
     }
 
     fun restoreDefaultPosition(): CapsuleConfig {
-        val updated = loadConfig().copy(lastXRatio = 0.94f, lastYRatio = 0.58f)
+        val updated = loadConfig().copy(lastXRatio = 0.0f, lastYRatio = 0.25f)
         saveConfig(updated)
         return updated
     }
@@ -176,6 +186,7 @@ class CapsulePrefs(context: Context) {
         private const val KEY_BACKEND_URL = "backend_url"
         private const val KEY_AUTH_TOKEN = "auth_token"
         private const val KEY_SETUP_COMPLETED = "setup_completed"
+        private const val KEY_PENDING_ENABLE_OVERLAY = "pending_enable_after_overlay"
         private const val KEY_ENABLED = "enabled"
         private const val KEY_ALWAYS_VISIBLE = "always_visible"
         private const val KEY_IDLE_OPACITY = "idle_opacity"
@@ -190,7 +201,51 @@ class CapsulePrefs(context: Context) {
         private const val KEY_EXECUTION_SPEED = "execution_speed"
         private const val KEY_ACTIVE_MODEL = "active_model"
 
-        val ALLOWED_SHORTCUTS = listOf("ask", "voice", "tasks", "speed", "models", "mcp", "history")
+        val DEFAULT_ARC_SHORTCUTS = listOf("ask_screen", "voice", "ask", "tasks", "hide")
+        val ALLOWED_SHORTCUTS = listOf("ask_screen", "voice", "ask", "tasks", "hide", "speed", "models", "mcp", "history")
+
+        fun normalizeShortcut(raw: String?): String = when (raw?.trim()?.lowercase()?.replace(' ', '_')?.replace('-', '_')) {
+            "talk" -> "voice"
+            "type" -> "ask"
+            "saved_tasks", "saved" -> "tasks"
+            "screen", "ask_about_screen" -> "ask_screen"
+            else -> raw?.trim()?.lowercase()?.replace(' ', '_')?.replace('-', '_').orEmpty()
+        }
+
+        fun shortcutDisplayLabel(key: String): String = when (normalizeShortcut(key)) {
+            "ask_screen" -> "Ask about this screen"
+            "voice" -> "Talk"
+            "ask" -> "Type"
+            "tasks" -> "Saved tasks"
+            "hide" -> "Hide"
+            "speed" -> "Speed mode"
+            "models" -> "Switch model"
+            "mcp" -> "Reconnect MCP"
+            "history" -> "History"
+            else -> key.replaceFirstChar { it.uppercase() }
+        }
+
+        fun cardSizeLabel(size: Float): String = when {
+            size < 0.90f -> "Compact"
+            size <= 1.12f -> "Standard"
+            else -> "Large"
+        }
+
+        fun isDefaultDigitalAssistant(context: Context): Boolean {
+            return try {
+                val assistant = android.provider.Settings.Secure.getString(
+                    context.contentResolver,
+                    "assistant",
+                ).orEmpty()
+                val voiceService = android.provider.Settings.Secure.getString(
+                    context.contentResolver,
+                    "voice_interaction_service",
+                ).orEmpty()
+                assistant.contains(context.packageName) || voiceService.contains(context.packageName)
+            } catch (_: Exception) {
+                false
+            }
+        }
 
         fun normalizeSpeed(raw: String?): String = when (raw?.trim()?.lowercase()?.replace('-', '_')) {
             "standard", "balanced", "normal" -> "standard"
