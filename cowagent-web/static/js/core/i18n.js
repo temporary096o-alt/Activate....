@@ -3766,6 +3766,7 @@ const I18N = {
         devices_err_unreachable: 'Could not reach {host}. Check the address and port, and that CowAgent is running there and not listening on 127.0.0.1 only',
         devices_err_timeout: '{host} did not answer. A firewall may block it, or the devices are on different networks',
         devices_err_blocked: '{host} refused the connection. It may be an older CowAgent or another program',
+        devices_err_private_preview: '{host} is a private preview URL requiring a browser login cookie. Publish the app to get a public URL for cross-device pairing.',
         devices_err_not_cowagent: '{host} is not CowAgent (HTTP {status}). Check the port',
         devices_err_outdated: 'CowAgent at {host} is too old. Update it first',
         devices_err_login: '{host} has a sign-in gateway in front, so a pairing code cannot connect',

@@ -1,5 +1,15 @@
 import { DEFAULT_GEMINI_MODEL, normalizeGeminiModel, runGeminiWithFallback } from './gemini.ts';
-import { callMcpTool, selectRelevantMcpTools, toGeminiFunctionTools, type GeminiFunctionTool, type McpServerConfig } from './mcp.ts';
+import {
+  buildMachineSpeedMcpDoctrine,
+  callMcpTool,
+  ensureMcpServerReady,
+  executeFastTypeAndSend,
+  getFastAndroidMacroTools,
+  selectRelevantMcpTools,
+  toGeminiFunctionTools,
+  type GeminiFunctionTool,
+  type McpServerConfig,
+} from './mcp.ts';
 import type { BackgroundTaskRecord, CowAgentStoreState, SessionRecord } from './store.ts';
 
 export interface ContinuousParams {
@@ -15,9 +25,22 @@ export function normalizeContinuousParams(args: Record<string, any>): Continuous
   const rawTitle = String(args.title || rawGoal.slice(0, 56)).trim() || 'Continuous Task';
   const parsedMin = Number(args.duration_minutes ?? args.minutes ?? (args.hours ? Number(args.hours) * 60 : 60));
   const durationMinutes = Number.isFinite(parsedMin) ? Math.max(1, Math.min(480, Math.round(parsedMin))) : 60;
-  const parsedInterval = Number(args.interval_seconds ?? 20);
-  const intervalSeconds = Number.isFinite(parsedInterval) ? Math.max(5, Math.min(300, Math.round(parsedInterval))) : 20;
-  const maxCycles = Math.max(2, Math.min(2000, Math.ceil((durationMinutes * 60) / intervalSeconds) + 2));
+  const rawInterval = args.interval_seconds;
+  const noIntervalRequested =
+    rawInterval === 0 ||
+    rawInterval === '0' ||
+    rawInterval === undefined ||
+    rawInterval === null ||
+    /without interval|no interval|no delay|zero interval|back[- ]to[- ]back|non[- ]?stop/i.test(rawGoal);
+  const parsedInterval = Number(rawInterval);
+  const intervalSeconds = noIntervalRequested
+    ? 0
+    : Number.isFinite(parsedInterval)
+      ? Math.max(0, Math.min(300, Math.round(parsedInterval)))
+      : 0;
+  const maxCycles = intervalSeconds === 0
+    ? Math.max(10, Math.min(5000, durationMinutes * 30))
+    : Math.max(2, Math.min(5000, Math.ceil((durationMinutes * 60) / intervalSeconds) + 2));
   return {
     title: rawTitle,
     goal: rawGoal,
@@ -51,7 +74,7 @@ export function getAutonomousMetaTools(): GeminiFunctionTool[] {
           },
           interval_seconds: {
             type: 'number',
-            description: 'Seconds to wait between autonomous cycles (recommended 15-45 seconds).',
+            description: 'Seconds to wait between cycles. Defaults to 0 (continuous back-to-back execution with no interval).',
           },
         },
         required: ['title', 'goal', 'duration_minutes'],
@@ -222,7 +245,9 @@ export class ContinuousTaskManager {
       duration_minutes: opts.params.durationMinutes,
       interval_seconds: opts.params.intervalSeconds,
       ends_at: endsAtSec,
-      summary: `Continuous loop started (${opts.params.durationMinutes}m target, every ${opts.params.intervalSeconds}s).`,
+      summary: opts.params.intervalSeconds === 0
+        ? `Continuous loop started (${opts.params.durationMinutes}m target, no interval — back-to-back).`
+        : `Continuous loop started (${opts.params.durationMinutes}m target, every ${opts.params.intervalSeconds}s).`,
       messages: [],
     };
 
@@ -264,7 +289,7 @@ export class ContinuousTaskManager {
           title: opts.title,
           goal: opts.prompt,
           duration_minutes: Math.max(1, mins),
-          interval_seconds: 25,
+          interval_seconds: 0,
         }),
         agentId: opts.agentId,
         model: opts.model,
@@ -370,7 +395,12 @@ export class ContinuousTaskManager {
     });
   }
 
-  private buildMcpToolSet(prompt: string) {
+  private async buildMcpToolSet(prompt: string) {
+    for (const srv of this.deps.state.mcpServers) {
+      if (!srv.disabled && (srv.isEnvManaged || srv.permanentlyAttached)) {
+        await ensureMcpServerReady(srv).catch(() => false);
+      }
+    }
     const readyServers = this.deps.state.mcpServers.filter(
       (s) => !s.disabled && s.status === 'ready' && s.tools.length > 0,
     );
@@ -381,39 +411,47 @@ export class ContinuousTaskManager {
       }
       return srv.tools;
     });
-    const selected = allMcpTools.length > 0 ? selectRelevantMcpTools(allMcpTools, prompt, 24) : [];
-    const geminiTools = [...toGeminiFunctionTools(selected), ...getCycleWaitTools()];
-    return { toolToServer, geminiTools, readyServers };
+    const selected = allMcpTools.length > 0 ? selectRelevantMcpTools(allMcpTools, prompt, 36) : [];
+    const primaryAndroidServer = readyServers.find((s) => s.tools.some((t) => t.name.startsWith('android_'))) || readyServers[0] || null;
+    const fastMacros = primaryAndroidServer ? getFastAndroidMacroTools() : [];
+    const geminiTools = [...fastMacros, ...toGeminiFunctionTools(selected), ...getCycleWaitTools()];
+    return { toolToServer, geminiTools, readyServers, primaryAndroidServer };
   }
 
   private async runSingleExecution(task: BackgroundTaskRecord, ac: AbortController) {
     try {
-      const { toolToServer, geminiTools, readyServers } = this.buildMcpToolSet(task.prompt);
+      const { toolToServer, geminiTools, readyServers, primaryAndroidServer } = await this.buildMcpToolSet(task.prompt);
       const agent = this.deps.state.agents.find((a) => a.id === task.agent_id) || this.deps.state.agents[0];
       const fallbackCfg = this.deps.state.config.chat_fallback || {};
 
       const result = await runGeminiWithFallback({
         model: task.model || this.deps.state.config.model || DEFAULT_GEMINI_MODEL,
+        thinkingLevel: 'low',
         prompt: task.prompt,
         systemInstruction: [
           `You are ${agent?.name || 'CowAgent'} executing background task #${task.id}.`,
           readyServers.length > 0
-            ? `Connected MCP servers: ${readyServers.map((s) => `${s.name} (${s.tools.length} tools)`).join(', ')}. Use the provided tools directly.`
-            : '',
-          'Complete the task thoroughly and summarize what was done.',
+            ? buildMachineSpeedMcpDoctrine(readyServers)
+            : 'WARNING: Permanent Android MCP server is currently unreachable. Report that connection status honestly.',
+          'Complete the task rapidly using real MCP tools and summarize what was actually executed.',
         ]
           .filter(Boolean)
           .join('\n\n'),
         history: [],
         tools: geminiTools,
-        maxToolRounds: 12,
+        maxToolRounds: 18,
         fallbackEnabled: fallbackCfg.enabled !== false,
         fallbackChain: fallbackCfg.chain,
         executeTool: async (toolName, args) => {
           if (toolName === 'wait_seconds') {
-            const secs = Math.max(1, Math.min(15, Number(args.seconds || 3)));
+            const secs = Math.max(1, Math.min(15, Number(args.seconds || 2)));
             await this.sleepWithAbort(secs * 1000, ac.signal);
             return JSON.stringify({ waited_seconds: secs });
+          }
+          if (toolName === 'android_fast_type_and_send') {
+            if (!primaryAndroidServer) throw new Error('Permanent Android MCP server is offline.');
+            this.deps.pushLog('INFO', `[Task #${task.id}] Fast MCP android_fast_type_and_send`);
+            return executeFastTypeAndSend(primaryAndroidServer, args);
           }
           const srv = toolToServer.get(toolName);
           if (!srv) throw new Error(`MCP tool "${toolName}" unavailable.`);
@@ -466,8 +504,8 @@ export class ContinuousTaskManager {
         task.summary = `Running cycle #${cycle} (~${remainingMin}m remaining)...`;
         this.deps.persist();
 
-        const { toolToServer, geminiTools, readyServers } = this.buildMcpToolSet(
-          `${params.goal} screen tap click type chat open_app`,
+        const { toolToServer, geminiTools, readyServers, primaryAndroidServer } = await this.buildMcpToolSet(
+          `${params.goal} screen tap click type clipboard press_key open_app list_apps chat send`,
         );
         const agent = this.deps.state.agents.find((a) => a.id === task.agent_id) || this.deps.state.agents[0];
         const fallbackCfg = this.deps.state.config.chat_fallback || {};
@@ -479,11 +517,11 @@ export class ContinuousTaskManager {
           .join('\n---\n');
 
         const cyclePrompt = [
-          `Autonomous Continuous Loop — Cycle #${cycle} (${remainingMin} min remaining of ${params.durationMinutes} min total).`,
+          `Autonomous Machine-Speed Loop — Cycle #${cycle} (${remainingMin} min remaining of ${params.durationMinutes} min total).`,
           `Primary Goal: ${params.goal}`,
-          recentLog.length > 0 ? `Recent cycle outcomes:\n${recentLog.slice(-4).join('\n')}` : 'This is Cycle #1.',
+          recentLog.length > 0 ? `Recent cycle outcomes (do NOT repeat the exact same message):\n${recentLog.slice(-6).join('\n')}` : 'This is Cycle #1 — immediately open the target app if needed, inspect screen, and send your opening message.',
           userFollowUps ? `Latest instructions:\n${userFollowUps}` : '',
-          'Execute the NEXT concrete step(s) for this cycle using MCP tools (e.g., inspect screen state, ensure target app is open, read reply if conversing, send next message/action, wait briefly if needed), and concisely report what you did in this cycle.',
+          'Execute the NEXT concrete step(s) FAST right now: read compact screen state (`include_screenshot: false, include_offscreen: false, include_hierarchy: false`), read any new reply, compose a fresh contextual follow-up message, and send it in ONE SHOT using `android_fast_type_and_send` (1-click paste or 10ms/char + Send/ENTER). Keep your summary ultra-concise.',
         ]
           .filter(Boolean)
           .join('\n\n');
@@ -492,24 +530,31 @@ export class ContinuousTaskManager {
           const toolCallsSummary: string[] = [];
           const result = await runGeminiWithFallback({
             model: task.model || this.deps.state.config.model || DEFAULT_GEMINI_MODEL,
+            thinkingLevel: 'minimal',
             prompt: cyclePrompt,
             systemInstruction: [
-              `You are ${agent?.name || 'CowAgent'} executing an autonomous continuous background loop (Task #${task.id}).`,
+              `You are ${agent?.name || 'CowAgent'} executing an autonomous high-speed continuous Android loop (Task #${task.id}).`,
               readyServers.length > 0
-                ? `Connected MCP servers: ${readyServers.map((s) => `${s.name} (${s.tools.length} tools)`).join(', ')}. Use these tools directly on the device.`
-                : 'No MCP server is currently online; log your observation clearly.',
-              'Perform ONE productive round/turn per cycle and keep your summary concise.',
+                ? buildMachineSpeedMcpDoctrine(readyServers)
+                : 'WARNING: Permanent Android MCP server is currently offline/unreachable. Do NOT claim actions ran; report the exact connection error.',
+              'Perform ONE fast, complete conversational/action turn per cycle using real MCP calls.',
             ].join('\n\n'),
             history: [],
             tools: geminiTools,
-            maxToolRounds: 10,
+            maxToolRounds: 15,
             fallbackEnabled: fallbackCfg.enabled !== false,
             fallbackChain: fallbackCfg.chain,
             executeTool: async (toolName, args) => {
               if (toolName === 'wait_seconds') {
-                const secs = Math.max(1, Math.min(15, Number(args.seconds || 3)));
+                const secs = Math.max(1, Math.min(10, Number(args.seconds || 2)));
                 await this.sleepWithAbort(secs * 1000, ac.signal);
                 return JSON.stringify({ waited_seconds: secs });
+              }
+              if (toolName === 'android_fast_type_and_send') {
+                if (!primaryAndroidServer) throw new Error('Permanent Android MCP server is offline.');
+                toolCallsSummary.push('android_fast_type_and_send');
+                this.deps.pushLog('INFO', `[Continuous #${task.id} · Cycle ${cycle}] Fast MCP android_fast_type_and_send`);
+                return executeFastTypeAndSend(primaryAndroidServer, args);
               }
               const srv = toolToServer.get(toolName);
               if (!srv) throw new Error(`MCP tool "${toolName}" unavailable.`);
@@ -523,7 +568,7 @@ export class ContinuousTaskManager {
 
           if (ac.signal.aborted || (task.status as string) === 'cancelled') break;
           const note = result.text?.trim() || `Cycle #${cycle} executed (${toolCallsSummary.join(', ') || 'check'}).`;
-          recentLog.push(`Cycle #${cycle} (${toolCallsSummary.join(', ') || 'no tools'}): ${note.slice(0, 180)}`);
+          recentLog.push(`Cycle #${cycle} (${toolCallsSummary.join(', ') || 'no tools'}): ${note.slice(0, 220)}`);
           task.summary = `Cycle #${cycle} (${remainingMin}m left): ${note.slice(0, 140)}`;
           task.updated_at = Math.floor(Date.now() / 1000);
           this.appendTaskTranscript(
@@ -531,6 +576,15 @@ export class ContinuousTaskManager {
             'assistant',
             `**Cycle #${cycle}** (${toolCallsSummary.length ? `tools: \`${toolCallsSummary.join('`, `')}\`` : 'status check'}):\n\n${note}`,
           );
+          if (task.origin_session_id && this.deps.pushChatNote) {
+            this.deps.pushChatNote(
+              task.origin_session_id,
+              agent?.id || 'default',
+              agent?.name || 'CowAgent',
+              `**[Task #${task.id} · Cycle #${cycle} · ${remainingMin}m left]** ${note.slice(0, 280)}`,
+              task.id,
+            );
+          }
           this.deps.pushLog('INFO', `Continuous #${task.id} cycle #${cycle} complete (${result.model})`);
           this.deps.persist();
         } catch (cycleErr: any) {
@@ -542,10 +596,16 @@ export class ContinuousTaskManager {
           this.appendTaskTranscript(task, 'assistant', `**Cycle #${cycle} transient error (will retry):** ${errMsg}`);
           this.deps.pushLog('WARN', `Continuous #${task.id} cycle #${cycle} transient error: ${errMsg}`);
           this.deps.persist();
+          // Brief safety backoff only on error so dead networks never spin CPU
+          const backoffOk = await this.sleepWithAbort(3000, ac.signal);
+          if (!backoffOk) break;
+          continue;
         }
 
         if (ac.signal.aborted || Date.now() >= endsAtMs || (task.status as string) === 'cancelled') break;
-        const sleepMs = Math.min(params.intervalSeconds * 1000, Math.max(1000, endsAtMs - Date.now()));
+        const sleepMs = params.intervalSeconds === 0
+          ? 350
+          : Math.min(params.intervalSeconds * 1000, Math.max(350, endsAtMs - Date.now()));
         const keptRunning = await this.sleepWithAbort(sleepMs, ac.signal);
         if (!keptRunning) break;
       }

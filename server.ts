@@ -44,7 +44,11 @@ import {
   transcribeGeminiAudio,
 } from './server/gemini.ts';
 import {
+  buildMachineSpeedMcpDoctrine,
   callMcpTool,
+  ensureMcpServerReady,
+  executeFastTypeAndSend,
+  getFastAndroidMacroTools,
   isAllowedMcpUrl,
   probeMcpServer,
   sanitizeServerForClient,
@@ -109,15 +113,20 @@ app.use((req, res, next) => {
   const reqOrigin = String(req.headers.origin || '').trim();
   const isOpenCorsPath =
     req.path === '/.well-known/cowagent' ||
+    req.path === '/api/health' ||
     req.path === '/auth/pair' ||
     req.path === '/auth/check' ||
+    req.path === '/auth/login' ||
     req.path === '/auth/logout';
   const hasBearer = Boolean(extractBearerToken(req));
-  if (reqOrigin && (req.method === 'OPTIONS' || isOpenCorsPath || hasBearer)) {
-    res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+  if (req.method === 'OPTIONS' || isOpenCorsPath || (reqOrigin && hasBearer)) {
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin || '*');
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Last-Event-ID');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    res.setHeader('Access-Control-Max-Age', '86400');
   }
   if (req.method === 'OPTIONS') {
     return res.status(204).end();
@@ -502,6 +511,15 @@ app.get('/config', (_req, res) => {
     api_keys_masked: geminiReady ? { gemini_api_key: 'Configured (server)' } : {},
     providers: providerMap,
     recommended_models: [...GEMINI_CHAT_MODELS],
+    mcp_power_source: (() => {
+      const primary = state.mcpServers.find((s) => s.isEnvManaged || s.permanentlyAttached) || state.mcpServers[0];
+      return {
+        attached: Boolean(primary && !primary.disabled),
+        name: primary?.name || '',
+        status: primary?.status || 'offline',
+        tool_count: primary?.tools.length || 0,
+      };
+    })(),
   });
 });
 
@@ -1085,6 +1103,13 @@ app.post('/message', (req, res) => {
   // Start async streaming generation immediately
   (async () => {
     const activeModel = normalizeGeminiModel(body.model || sess.settings.model || state.config.model || DEFAULT_GEMINI_MODEL);
+    // Always ensure the permanent Android MCP server is live and loaded with real tool schemas
+    for (const srv of state.mcpServers) {
+      if (!srv.disabled && (srv.isEnvManaged || srv.permanentlyAttached)) {
+        await ensureMcpServerReady(srv).catch(() => false);
+      }
+    }
+
     const readyMcpServers = state.mcpServers.filter((s) => !s.disabled && s.status === 'ready' && s.tools.length > 0);
     const toolToServer = new Map<string, McpServerConfig>();
     const allMcpTools = readyMcpServers.flatMap((srv) => {
@@ -1093,8 +1118,14 @@ app.post('/message', (req, res) => {
       }
       return srv.tools;
     });
-    const selectedTools = allMcpTools.length > 0 ? selectRelevantMcpTools(allMcpTools, prompt, 24) : [];
+    const selectedTools = allMcpTools.length > 0 ? selectRelevantMcpTools(allMcpTools, prompt, 36) : [];
+    const primaryAndroidServer =
+      readyMcpServers.find((s) => s.tools.some((t) => t.name.startsWith('android_'))) ||
+      readyMcpServers[0] ||
+      null;
+    const fastMacroTools = primaryAndroidServer ? getFastAndroidMacroTools() : [];
     const geminiTools = [
+      ...fastMacroTools,
       ...toGeminiFunctionTools(selectedTools),
       ...getAutonomousMetaTools(),
     ];
@@ -1116,13 +1147,13 @@ app.post('/message', (req, res) => {
       `Active model: ${activeModel}.`,
       `Loaded skills: ${Array.from(state.skills.keys()).join(', ')}.`,
       readyMcpServers.length > 0
-        ? `Connected live MCP servers: ${readyMcpServers.map((s) => `${s.name} (${s.tools.length} tools)`).join(', ')}. You can call the provided android_* tools directly to inspect or control the user's connected Android device.`
-        : '',
+        ? buildMachineSpeedMcpDoctrine(readyMcpServers)
+        : 'CRITICAL WARNING: The permanent Android MCP server (android-remote-control) is currently offline or unreachable. Do NOT pretend to execute any Android or MCP actions; clearly report the MCP connection error and ask the user to verify the live tunnel/device.',
       [
         'AUTONOMOUS CONTINUOUS BACKGROUND EXECUTION:',
         'You HAVE a built-in Continuous Task Runner tool `start_continuous_task`, plus `stop_continuous_task`, `get_continuous_task_status`, and `wait_seconds`.',
         'Whenever the user asks you to run a task continuously, in a loop, or for an extended duration (such as 10 minutes, 1 hour, 2 hours, or in the background), NEVER say you cannot run continuous or multi-hour tasks!',
-        'Instead: (1) execute any immediate opening/setup MCP calls right now (for example `android_open_app` / `android_get_screen_state`), (2) call `start_continuous_task` with the requested `duration_minutes` (e.g. 60 for 1 hour, 120 for 2 hours), `interval_seconds` (e.g. 25), and the complete `goal`, and (3) clearly report the running background task ID so the user can watch live cycles or stop it in Tasks > Board.',
+        'Instead: (1) execute immediate opening/setup MCP calls right now (e.g. `android_list_apps`/`android_open_app` -> `android_get_screen_state` -> `android_fast_type_and_send`), (2) call `start_continuous_task` with the requested `duration_minutes` (e.g. 60 for 1 hour, 120 for 2 hours), `interval_seconds: 0` (no delay — continuous back-to-back cycles), and the complete `goal`, and (3) clearly report the running background task ID so the user can watch live cycles in chat or Tasks > Board.',
       ].join(' '),
       'Respond clearly using clean Markdown.',
     ].filter(Boolean);
@@ -1136,7 +1167,7 @@ app.post('/message', (req, res) => {
         systemInstruction: systemParts.join('\n\n'),
         history: sess.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content })),
         tools: geminiTools,
-        maxToolRounds: 12,
+        maxToolRounds: 18,
         fallbackEnabled: fallbackCfg.enabled !== false,
         fallbackChain: fallbackCfg.chain,
         onModelFallback: (nextModel, reason) => {
@@ -1165,7 +1196,7 @@ app.post('/message', (req, res) => {
               duration_minutes: params.durationMinutes,
               interval_seconds: params.intervalSeconds,
               ends_at: task.ends_at,
-              message: `Background continuous task #${task.id} started and executing cycles autonomously.`,
+              message: `Background continuous task #${task.id} started and executing fast cycles autonomously.`,
             });
           }
           if (toolName === 'stop_continuous_task') {
@@ -1180,9 +1211,16 @@ app.post('/message', (req, res) => {
             return JSON.stringify(continuousManager.getStatus(Number(args.task_id)));
           }
           if (toolName === 'wait_seconds') {
-            const secs = Math.max(1, Math.min(15, Number(args.seconds || 3)));
+            const secs = Math.max(1, Math.min(15, Number(args.seconds || 2)));
             await new Promise((r) => setTimeout(r, secs * 1000));
             return JSON.stringify({ waited_seconds: secs });
+          }
+          if (toolName === 'android_fast_type_and_send') {
+            if (!primaryAndroidServer) {
+              throw new Error('Permanent Android MCP server is offline.');
+            }
+            pushLog('INFO', `Calling fast MCP macro android_fast_type_and_send on ${primaryAndroidServer.name}`);
+            return executeFastTypeAndSend(primaryAndroidServer, args);
           }
           const targetServer = toolToServer.get(toolName);
           if (!targetServer) {
@@ -1228,7 +1266,7 @@ app.post('/message', (req, res) => {
           title: prompt.slice(0, 56),
           goal: prompt,
           duration_minutes: Math.max(1, mins),
-          interval_seconds: 25,
+          interval_seconds: 0,
         });
         const autoArgs = {
           title: params.title,
@@ -1264,12 +1302,14 @@ app.post('/message', (req, res) => {
           result: toolOut,
         });
         const confirmation = [
-          `Started continuous autonomous background task **#${autoTask.id}** (${autoTask.title}).`,
-          `- **Duration:** ${params.durationMinutes} minutes (checking & executing every ${params.intervalSeconds}s)`,
-          `- **MCP Tools:** ${readyMcpServers.length > 0 ? readyMcpServers.map((s) => `${s.name} (${s.tools.length} tools)`).join(', ') : 'Autonomous runner active'}`,
-          `- You can watch live cycles or stop it anytime under **Tasks > Board**.`,
+          `Started continuous zero-interval background task **#${autoTask.id}** (${autoTask.title}).`,
+          `- **Duration:** ${params.durationMinutes} minutes (${params.intervalSeconds === 0 ? 'continuous back-to-back, no interval' : `every ${params.intervalSeconds}s`})`,
+          `- **MCP Tools:** ${readyMcpServers.length > 0 ? readyMcpServers.map((s) => `${s.name} (${s.tools.length} live tools)`).join(', ') : 'Offline — reconnect required'}`,
+          `- Live cycle updates stream directly into this chat session and **Tasks > Board**.`,
         ].join('\n');
-        finalReplyText = confirmation;
+        finalReplyText = finalReplyText?.trim()
+          ? `${finalReplyText}\n\n---\n\n${confirmation}`
+          : confirmation;
         emitStreamEvent(streamState, { type: 'delta', content: `\n\n${confirmation}` });
       }
 
@@ -1351,7 +1391,18 @@ app.get('/stream', (req, res) => {
   }
 
   streamState.subscribers.add(res);
+  const keepaliveTimer = setInterval(() => {
+    try {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    } catch {
+      clearInterval(keepaliveTimer);
+      streamState.subscribers.delete(res);
+    }
+  }, 15_000);
   req.on('close', () => {
+    clearInterval(keepaliveTimer);
     streamState.subscribers.delete(res);
   });
 });
@@ -2265,6 +2316,7 @@ app.post('/api/pairing', async (req, res) => {
         [publicUrl, baseUrlRaw, ...lanUrls, reqOrigin].filter((u) => isReachablePairingUrl(u)),
       ),
     );
+    const hasOnlyPrivateDevPreview = urls.length > 0 && urls.every((u) => /ais-dev-.*\.run\.app/i.test(u));
     if (urls.length === 0) {
       return res.json({ status: 'error', reason: 'local_only', message: 'No reachable address found.' });
     }
@@ -2304,6 +2356,9 @@ app.post('/api/pairing', async (req, res) => {
       link,
       qr_image: qrImage,
       expires_in: expiresIn,
+      warning: hasOnlyPrivateDevPreview
+        ? 'This private ais-dev preview URL requires a browser session cookie and blocks cross-origin pairing from other CowAgent apps. Publish the app to get a public URL for external pairing.'
+        : undefined,
     });
   } catch (err: any) {
     res.status(500).json({ status: 'error', message: err?.message || 'Failed to create pairing QR code' });
@@ -2502,19 +2557,11 @@ app.use('/api', (_req, res) => {
 async function initializeConfiguredMcpServers() {
   for (const srv of state.mcpServers) {
     if (srv.disabled) continue;
-    const probe = await probeMcpServer({
-      url: srv.url,
-      localUrl: srv.localUrl,
-      isEnvManaged: srv.isEnvManaged,
-    });
-    srv.status = probe.status;
-    srv.tools = probe.tools;
-    srv.lastError = probe.error || '';
-    srv.lastCheckedAt = Date.now();
-    if (probe.ok) {
-      pushLog('INFO', `MCP server "${srv.name}" connected (${probe.tools.length} tools loaded)`);
+    const ok = await ensureMcpServerReady(srv, { force: true });
+    if (ok) {
+      pushLog('INFO', `MCP server "${srv.name}" permanently connected (${srv.tools.length} live tools loaded)`);
     } else {
-      pushLog('WARN', `MCP server "${srv.name}" unavailable: ${probe.error || 'unknown error'}`);
+      pushLog('WARN', `MCP server "${srv.name}" unavailable: ${srv.lastError || 'unknown error'}`);
     }
   }
 }

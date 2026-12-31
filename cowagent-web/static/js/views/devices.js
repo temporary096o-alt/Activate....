@@ -389,6 +389,7 @@ function renderDevicePairing() {
                 ${p.expired ? `<button onclick="startDevicePairing()" class="absolute inset-0 m-auto w-28 h-9 rounded-lg bg-primary-500 hover:bg-primary-600 text-white text-xs font-medium cursor-pointer shadow">${escapeHtml(t('devices_regenerate'))}</button>` : ''}
             </div>
             <div class="min-w-0 flex-1 grid gap-4 content-start">
+                ${p.warning ? `<div class="flex items-start gap-2 text-xs leading-relaxed text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border border-amber-200/70 dark:border-amber-400/20 rounded-lg px-3 py-2"><i class="fas fa-triangle-exclamation mt-0.5 flex-shrink-0"></i><span>${escapeHtml(p.warning)}</span></div>` : ''}
                 ${steps}
                 <div class="grid sm:grid-cols-2 gap-4">
                     <div>

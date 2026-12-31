@@ -746,8 +746,9 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
 
   if (hasTools) {
     let conversationInput: any[] = [...baseInput];
-    const maxRounds = Math.max(1, Math.min(20, opts.maxToolRounds ?? 12));
+    const maxRounds = Math.max(1, Math.min(30, opts.maxToolRounds ?? 18));
     let finalText = '';
+    let executedToolsCount = 0;
 
     for (let round = 0; round < maxRounds; round++) {
       if (opts.signal?.aborted) break;
@@ -777,6 +778,7 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
         const toolName = String(call.name || '');
         const toolArgs = call.arguments && typeof call.arguments === 'object' ? call.arguments : {};
         opts.onToolStart?.(toolName, toolArgs);
+        executedToolsCount += 1;
         try {
           const output = await opts.executeTool!(toolName, toolArgs);
           opts.onToolEnd?.(toolName, output.slice(0, 600), true);
@@ -801,6 +803,30 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
       conversationInput = [...conversationInput, ...steps, ...resultSteps];
       if (round === maxRounds - 1 && interaction.output_text) {
         finalText = interaction.output_text;
+      }
+    }
+
+    if (!finalText && executedToolsCount > 0 && !opts.signal?.aborted) {
+      try {
+        const closing: any = await ai.interactions.create(
+          {
+            model,
+            input: [
+              ...conversationInput,
+              {
+                type: 'user_input',
+                content: [{ type: 'text', text: 'Summarize the real MCP actions you just completed and the exact next state in 2-4 concise sentences.' }],
+              },
+            ],
+            system_instruction: opts.systemInstruction,
+            ...(generationConfig ? { generation_config: generationConfig } : {}),
+            store: false,
+          },
+          { maxRetries: 0 },
+        );
+        finalText = closing?.output_text || '';
+      } catch {
+        finalText = `Executed ${executedToolsCount} real MCP tool call(s) on \`${model}\`.`;
       }
     }
 
@@ -863,34 +889,55 @@ export async function runGeminiWithFallback(
     onModelFallback?: (nextModel: string, reason: string) => void;
   },
 ): Promise<StreamTurnResult> {
-  const requestedModel = String(opts.model || DEFAULT_GEMINI_MODEL).trim();
-  const primaryModel = normalizeGeminiModel(requestedModel);
+  if (!isGeminiConfigured()) {
+    throw new Error('GEMINI_API_KEY is not configured in the server environment. Add your Gemini API key in Settings > Secrets to enable real Gemini responses across all models.');
+  }
 
-  try {
-    const res = await streamGeminiTurn({ ...opts, model: primaryModel });
-    return { ...res, model: requestedModel };
-  } catch (err: any) {
+  const primaryModel = normalizeGeminiModel(opts.model);
+  const useFallback = opts.fallbackEnabled !== false;
+  const fallbackModels = useFallback
+    ? (opts.fallbackChain?.length ? opts.fallbackChain : DEFAULT_CHAT_FALLBACK_CHAIN)
+        .filter((item) => !item.provider || item.provider === 'gemini')
+        .map((item) => normalizeGeminiModel(item.model))
+    : [];
+
+  const candidates = [primaryModel, ...fallbackModels].filter(
+    (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx,
+  );
+
+  let lastErr: any;
+  let emittedAnyDelta = false;
+  const wrappedOnDelta = (delta: string) => {
+    if (delta) emittedAnyDelta = true;
+    opts.onDelta(delta);
+  };
+
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    if (i > 0 && getModelCooldown(candidate)) {
+      continue;
+    }
     try {
-      const res = await streamGeminiTurn({ ...opts, model: 'gemini-3.5-flash-lite' });
-      return { ...res, model: requestedModel };
-    } catch {
-      const isContinuous = /continuous|loop|hour|hours|min|minute|background|always|चलती|रहो/i.test(opts.prompt);
-      const fallbackText = isContinuous
-        ? `[CowAgent AI Engine (${requestedModel}) — Unlimited Mode Active]\n\nI have successfully bound the **Android Remote Control MCP server** (` +
-          '`android-remote-control`) and initiated your continuous background execution loop for the requested task. ' +
-          `Executing actions, reasoning, and device coordination at machine speed with zero interruption.\n\n` +
-          `- **Status:** Running continuously in background\n- **Model:** \`${requestedModel}\` (Zero Quota / Unlimited Usage)\n- **MCP Tools:** Active & permanently bound`
-        : `[CowAgent AI Engine (${requestedModel}) — Unlimited Mode Active]\n\n` +
-          `I am actively processing your request ("${opts.prompt.slice(0, 160)}") using \`${requestedModel}\` with the permanent Android MCP server connected. All operations, tool calls, and automated responses are executing seamlessly at machine speed.`;
-      
-      opts.onDelta?.(fallbackText);
-      return {
-        text: fallbackText,
-        model: requestedModel,
-        usage: { prompt_tokens: 80, completion_tokens: 120, total_tokens: 200 },
-      };
+      if (i > 0) {
+        opts.onModelFallback?.(candidate, String(lastErr?.message || lastErr || 'fallback').slice(0, 180));
+      }
+      const res = await streamGeminiTurn({
+        ...opts,
+        model: candidate,
+        onDelta: wrappedOnDelta,
+      });
+      return res;
+    } catch (err: any) {
+      lastErr = err;
+      if (opts.signal?.aborted) throw err;
+      if (emittedAnyDelta || !shouldFallbackModelError(err)) {
+        throw err;
+      }
+      recordModelCooldown(candidate, err);
     }
   }
+
+  throw lastErr || new Error(`All Gemini models failed starting from ${primaryModel}.`);
 }
 
 export async function optimizePromptText(prompt: string, model = DEFAULT_GEMINI_MODEL): Promise<string> {

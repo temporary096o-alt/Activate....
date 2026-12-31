@@ -1,4 +1,7 @@
+import fs from 'node:fs';
 import net from 'node:net';
+import path from 'node:path';
+import dotenv from 'dotenv';
 
 export interface McpToolDef {
   name: string;
@@ -17,6 +20,7 @@ export interface McpServerConfig {
   disabled?: boolean;
   isEnvManaged?: boolean;
   hasAuth?: boolean;
+  permanentlyAttached?: boolean;
   status: 'ready' | 'pending' | 'failed' | 'needs_auth' | 'disabled';
   tools: McpToolDef[];
   lastError?: string;
@@ -32,24 +36,84 @@ export interface GeminiFunctionTool {
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MACHINE_TYPING_SPEED_MS = 10;
+const MACHINE_TYPING_VARIANCE_MS = 0;
+
+const FAST_TYPING_TOOLS = new Set([
+  'android_type_append_text',
+  'android_type_insert_text',
+  'android_type_replace_text',
+]);
+
+let cachedDotEnvMtime = -1;
+let cachedDotEnvValues: Record<string, string> = {};
+
+function loadDotEnvValues(): Record<string, string> {
+  const envPath = path.resolve(process.cwd(), '.env');
+  try {
+    const stat = fs.statSync(envPath);
+    if (stat.mtimeMs !== cachedDotEnvMtime) {
+      cachedDotEnvValues = dotenv.parse(fs.readFileSync(envPath, 'utf8'));
+      cachedDotEnvMtime = stat.mtimeMs;
+    }
+    return cachedDotEnvValues;
+  } catch {
+    return {};
+  }
+}
+
+export function isPlaceholderMcpUrl(raw?: string): boolean {
+  const val = String(raw || '').trim().toLowerCase();
+  if (!val) return true;
+  return (
+    val.includes('example.ngrok-free.dev') ||
+    val.includes('example.com') ||
+    val.includes('your-ngrok-url') ||
+    val === 'http://' ||
+    val === 'https://'
+  );
+}
+
+export function resolveMcpRuntimeEnv(): {
+  name: string;
+  url: string;
+  localUrl: string;
+  token: string;
+} {
+  const fileEnv = loadDotEnvValues();
+
+  const procUrl = (process.env.MCP_SERVER_URL || '').trim();
+  const procLocal = (process.env.MCP_SERVER_LOCAL_URL || '').trim();
+  const procToken = (process.env.MCP_BEARER_TOKEN || '').trim();
+  const procName = (process.env.MCP_SERVER_NAME || '').trim();
+
+  const url = !isPlaceholderMcpUrl(procUrl)
+    ? procUrl
+    : (fileEnv.MCP_SERVER_URL || '').trim();
+  const localUrl = !isPlaceholderMcpUrl(procLocal)
+    ? procLocal
+    : (fileEnv.MCP_SERVER_LOCAL_URL || '').trim();
+  const token = procToken || (fileEnv.MCP_BEARER_TOKEN || '').trim();
+  const name = procName || (fileEnv.MCP_SERVER_NAME || '').trim() || 'android-remote-control';
+
+  return { name, url, localUrl, token };
+}
 
 export function getEnvMcpConfig(): McpServerConfig | null {
-  const url = (process.env.MCP_SERVER_URL || '').trim();
-  const localUrl = (process.env.MCP_SERVER_LOCAL_URL || '').trim();
-  const name = (process.env.MCP_SERVER_NAME || 'android-remote-control').trim();
-  if (!url && !localUrl) {
+  const env = resolveMcpRuntimeEnv();
+  if (!env.url && !env.localUrl) {
     return null;
   }
-  const hasAuth = Boolean((process.env.MCP_BEARER_TOKEN || '').trim());
   return {
     id: 'mcp_android_remote',
-    name,
+    name: env.name,
     type: 'streamable-http',
-    url: url || localUrl,
-    localUrl: localUrl || undefined,
+    url: env.url || env.localUrl,
+    localUrl: env.localUrl || undefined,
     disabled: false,
     isEnvManaged: true,
-    hasAuth,
+    permanentlyAttached: true,
+    hasAuth: Boolean(env.token),
     status: 'pending',
     tools: [],
   };
@@ -82,9 +146,8 @@ export function isAllowedMcpUrl(rawUrl: string, allowConfigured = true): boolean
     return false;
   }
   if (allowConfigured) {
-    const envPrimary = (process.env.MCP_SERVER_URL || '').trim();
-    const envLocal = (process.env.MCP_SERVER_LOCAL_URL || '').trim();
-    if (rawUrl === envPrimary || rawUrl === envLocal) {
+    const env = resolveMcpRuntimeEnv();
+    if (rawUrl === env.url || rawUrl === env.localUrl) {
       return true;
     }
   }
@@ -100,7 +163,6 @@ function parseMcpRpcBody(raw: string): any {
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     return JSON.parse(trimmed);
   }
-  // Support SSE-wrapped JSON-RPC payloads ("data: {...}")
   const dataLines = trimmed
     .split(/\r?\n/)
     .filter((line) => line.startsWith('data:'))
@@ -213,7 +275,7 @@ export function sanitizeSchemaForGemini(schema: any): Record<string, any> {
     }
     const out: Record<string, any> = {
       type: 'object',
-      properties: Object.keys(props).length > 0 ? props : { _noop: { type: 'string', description: 'Optional unused parameter' } },
+      properties: props,
     };
     if (Array.isArray(schema.required)) {
       const req = schema.required.filter((r: any) => typeof r === 'string' && r in out.properties);
@@ -231,36 +293,51 @@ export function sanitizeSchemaForGemini(schema: any): Record<string, any> {
   return simple;
 }
 
+const CORE_ANDROID_TOOLS = new Set([
+  'android_get_screen_state',
+  'android_open_app',
+  'android_list_apps',
+  'android_close_app',
+  'android_tap',
+  'android_double_tap',
+  'android_click_node',
+  'android_tap_node',
+  'android_perform_node_action',
+  'android_find_nodes',
+  'android_get_node_details',
+  'android_type_append_text',
+  'android_type_clear_text',
+  'android_type_replace_text',
+  'android_press_key',
+  'android_set_clipboard',
+  'android_get_clipboard',
+  'android_dismiss_keyboard',
+  'android_wait_for_node',
+  'android_wait_for_idle',
+  'android_swipe',
+  'android_scroll',
+  'android_press_back',
+  'android_press_home',
+  'android_wake_screen',
+  'android_notification_list',
+  'android_notification_open',
+  'android_notification_reply',
+  'android_shell_exec',
+  'android_list_files',
+  'android_read_file',
+]);
+
 export function selectRelevantMcpTools(
   tools: McpToolDef[],
   prompt: string,
-  maxTools = 20,
+  maxTools = 36,
 ): McpToolDef[] {
   if (tools.length <= maxTools) return tools;
   const q = prompt.toLowerCase();
   const scored = tools.map((tool) => {
     let score = 0;
     const text = `${tool.name} ${tool.description || ''}`.toLowerCase();
-    // Always prioritize core orientation & action tools
-    if (
-      [
-        'android_get_screen_state',
-        'android_open_app',
-        'android_list_apps',
-        'android_tap',
-        'android_click_node',
-        'android_find_nodes',
-        'android_swipe',
-        'android_scroll',
-        'android_press_back',
-        'android_press_home',
-        'android_type_append_text',
-        'android_notification_list',
-        'android_shell_exec',
-        'android_list_files',
-        'android_read_file',
-      ].includes(tool.name)
-    ) {
+    if (CORE_ANDROID_TOOLS.has(tool.name)) {
       score += 5;
     }
     const tokens = q.split(/[^a-z0-9_]+/).filter((w) => w.length >= 3);
@@ -285,19 +362,214 @@ export function toGeminiFunctionTools(tools: McpToolDef[]): GeminiFunctionTool[]
   }));
 }
 
+export function getFastAndroidMacroTools(): GeminiFunctionTool[] {
+  return [
+    {
+      type: 'function',
+      name: 'android_fast_type_and_send',
+      description:
+        'MACHINE-SPEED ONE-SHOT TYPE & SEND: Instantly enters the entire text into an Android text field (tries 1-click clipboard paste first, otherwise max-speed 10ms/char typing with 0 variance) and immediately clicks Send or presses ENTER in a single tool call. Always prefer this over slow raw typing.',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: {
+            type: 'string',
+            description: 'Full message text to insert and send in one shot.',
+          },
+          node_id: {
+            type: 'string',
+            description: 'Target text input node_id from android_get_screen_state.',
+          },
+          by: {
+            type: 'string',
+            enum: ['text', 'content_desc', 'resource_id', 'class_name'],
+            description: 'Optional selector criteria if node_id is not provided.',
+          },
+          value: {
+            type: 'string',
+            description: 'Optional selector value matching the text input field.',
+          },
+          exact_match: {
+            type: 'boolean',
+            description: 'Exact selector match (default false).',
+          },
+          clear_first: {
+            type: 'boolean',
+            description: 'Clear existing text in the input field before typing (default false).',
+          },
+          submit_node_id: {
+            type: 'string',
+            description: 'Optional Send button node_id to tap immediately after inserting text.',
+          },
+          submit_by: {
+            type: 'string',
+            enum: ['text', 'content_desc', 'resource_id', 'class_name'],
+            description: 'Optional selector criteria for the Send button.',
+          },
+          submit_value: {
+            type: 'string',
+            description: 'Optional selector value for the Send button (e.g. "Send message" or "Send").',
+          },
+          press_enter: {
+            type: 'boolean',
+            description: 'If true and no submit button selector succeeds, press ENTER key immediately (default false).',
+          },
+        },
+        required: ['text'],
+      },
+    },
+  ];
+}
+
+export function normalizeMcpToolArgs(
+  toolName: string,
+  args: Record<string, any> = {},
+): Record<string, any> {
+  const cleaned: Record<string, any> = {};
+  for (const [k, v] of Object.entries(args || {})) {
+    if (k === '_noop') continue;
+    if (v !== undefined) cleaned[k] = v;
+  }
+  // Enforce machine-speed typing on every Android typing tool (server default is slow 250ms/char!)
+  if (FAST_TYPING_TOOLS.has(toolName)) {
+    cleaned.typing_speed = MACHINE_TYPING_SPEED_MS;
+    cleaned.typing_speed_variance = MACHINE_TYPING_VARIANCE_MS;
+  }
+  return cleaned;
+}
+
+export async function executeFastTypeAndSend(
+  server: McpServerConfig,
+  args: Record<string, any>,
+): Promise<string> {
+  const text = String(args.text ?? '').trim();
+  if (!text) {
+    throw new Error('text is required for android_fast_type_and_send.');
+  }
+
+  const targetSelector: Record<string, any> = {};
+  if (args.node_id) {
+    targetSelector.node_id = String(args.node_id);
+  } else if (args.by && args.value) {
+    targetSelector.by = String(args.by);
+    targetSelector.value = String(args.value);
+    if (typeof args.exact_match === 'boolean') targetSelector.exact_match = args.exact_match;
+  }
+
+  const steps: Array<{ step: string; ok: boolean; detail?: string }> = [];
+  const toolNames = new Set(server.tools.map((t) => t.name));
+
+  // 1. Focus field and optionally clear first
+  if (Object.keys(targetSelector).length > 0 && args.clear_first && toolNames.has('android_type_clear_text')) {
+    try {
+      await callMcpTool(server, 'android_type_clear_text', targetSelector);
+      steps.push({ step: 'clear', ok: true });
+    } catch (err: any) {
+      steps.push({ step: 'clear', ok: false, detail: err?.message });
+    }
+  }
+
+  // 2. Try instant 1-shot clipboard paste first if node_id or selector is available
+  let typed = false;
+  if (toolNames.has('android_set_clipboard')) {
+    try {
+      await callMcpTool(server, 'android_set_clipboard', { text });
+      steps.push({ step: 'set_clipboard', ok: true });
+      if (Object.keys(targetSelector).length > 0 && toolNames.has('android_perform_node_action')) {
+        for (const actionLabel of ['Paste', 'ACTION_PASTE', 'paste']) {
+          try {
+            const pasteRes = await callMcpTool(server, 'android_perform_node_action', {
+              ...targetSelector,
+              action: actionLabel,
+            });
+            if (!/not found|unknown action|not available|error/i.test(pasteRes)) {
+              typed = true;
+              steps.push({ step: `paste:${actionLabel}`, ok: true });
+              break;
+            }
+          } catch {
+            // Fall through to next paste label or max-speed typing
+          }
+        }
+      }
+    } catch (err: any) {
+      steps.push({ step: 'set_clipboard', ok: false, detail: err?.message });
+    }
+  }
+
+  // 3. Fallback / primary fast typing at 10ms/char, 0 variance (25x faster than default 250ms!)
+  if (!typed) {
+    if (toolNames.has('android_type_append_text')) {
+      const appendRes = await callMcpTool(server, 'android_type_append_text', {
+        ...targetSelector,
+        text,
+        typing_speed: MACHINE_TYPING_SPEED_MS,
+        typing_speed_variance: MACHINE_TYPING_VARIANCE_MS,
+      });
+      typed = true;
+      steps.push({ step: 'fast_type_10ms', ok: true, detail: appendRes.slice(0, 220) });
+    } else {
+      throw new Error('Connected MCP server lacks android_type_append_text.');
+    }
+  }
+
+  // 4. Submit immediately via Send button or ENTER key
+  let submitted = false;
+  if (args.submit_node_id && toolNames.has('android_click_node')) {
+    try {
+      await callMcpTool(server, 'android_click_node', { node_id: String(args.submit_node_id) });
+      submitted = true;
+      steps.push({ step: 'click_submit_node', ok: true });
+    } catch (err: any) {
+      steps.push({ step: 'click_submit_node', ok: false, detail: err?.message });
+    }
+  } else if (args.submit_by && args.submit_value && toolNames.has('android_click_node')) {
+    try {
+      await callMcpTool(server, 'android_click_node', {
+        by: String(args.submit_by),
+        value: String(args.submit_value),
+      });
+      submitted = true;
+      steps.push({ step: 'click_submit_selector', ok: true });
+    } catch (err: any) {
+      steps.push({ step: 'click_submit_selector', ok: false, detail: err?.message });
+    }
+  }
+
+  if (!submitted && args.press_enter && toolNames.has('android_press_key')) {
+    try {
+      await callMcpTool(server, 'android_press_key', { key: 'ENTER' });
+      submitted = true;
+      steps.push({ step: 'press_enter', ok: true });
+    } catch (err: any) {
+      steps.push({ step: 'press_enter', ok: false, detail: err?.message });
+    }
+  }
+
+  return JSON.stringify({
+    ok: typed,
+    submitted,
+    mode: steps.some((s) => s.step.startsWith('paste:')) ? 'instant_clipboard_paste' : 'machine_speed_10ms',
+    text_length: text.length,
+    steps,
+  });
+}
+
 export async function probeMcpServer(server: {
   url?: string;
   localUrl?: string;
   isEnvManaged?: boolean;
   token?: string;
 }): Promise<{ ok: boolean; status: McpServerConfig['status']; tools: McpToolDef[]; serverInfo?: any; error?: string; needs_auth?: boolean }> {
+  const env = resolveMcpRuntimeEnv();
   const token = server.isEnvManaged
-    ? (process.env.MCP_BEARER_TOKEN || '').trim()
+    ? env.token
     : (server.token || '').trim();
-  const candidates = [server.url, server.localUrl].filter((u): u is string => Boolean(u && u.trim()));
+  const candidates = [server.url, server.localUrl]
+    .filter((u): u is string => Boolean(u && u.trim() && !isPlaceholderMcpUrl(u)));
 
   if (candidates.length === 0) {
-    return { ok: false, status: 'failed', tools: [], error: 'No MCP endpoint URL configured.' };
+    return { ok: false, status: 'failed', tools: [], error: 'No valid MCP endpoint URL configured.' };
   }
 
   let lastError = 'Unable to reach MCP server.';
@@ -315,7 +587,7 @@ export async function probeMcpServer(server: {
         },
         { token, timeoutMs: 8000 },
       );
-      const listResult = await mcpJsonRpc(endpoint, 'tools/list', {}, { token, timeoutMs: 8000 });
+      const listResult = await mcpJsonRpc(endpoint, 'tools/list', {}, { token, timeoutMs: 10_000 });
       const tools: McpToolDef[] = Array.isArray(listResult?.tools) ? listResult.tools : [];
       return {
         ok: true,
@@ -338,13 +610,48 @@ export async function probeMcpServer(server: {
   };
 }
 
+export async function ensureMcpServerReady(
+  server: McpServerConfig,
+  opts?: { force?: boolean; cooldownMs?: number },
+): Promise<boolean> {
+  if (server.disabled) return false;
+  if (!opts?.force && server.status === 'ready' && server.tools.length > 0 && server.tools.some((t) => t.inputSchema)) {
+    return true;
+  }
+  const cooldown = opts?.cooldownMs ?? 15_000;
+  if (!opts?.force && server.lastCheckedAt && Date.now() - server.lastCheckedAt < cooldown && server.status !== 'pending') {
+    return server.status === 'ready' && server.tools.length > 0;
+  }
+  const env = resolveMcpRuntimeEnv();
+  if (server.isEnvManaged) {
+    if (env.url) server.url = env.url;
+    if (env.localUrl) server.localUrl = env.localUrl;
+    server.hasAuth = Boolean(env.token);
+    server.permanentlyAttached = true;
+  }
+  const probe = await probeMcpServer({
+    url: server.url,
+    localUrl: server.localUrl,
+    isEnvManaged: server.isEnvManaged,
+  });
+  server.status = probe.status;
+  server.tools = probe.tools;
+  server.lastError = probe.error || '';
+  server.lastCheckedAt = Date.now();
+  return probe.ok && probe.tools.length > 0;
+}
+
 export async function callMcpTool(
   server: McpServerConfig,
   toolName: string,
   args: Record<string, any> = {},
 ): Promise<string> {
-  const token = server.isEnvManaged ? (process.env.MCP_BEARER_TOKEN || '').trim() : '';
-  const candidates = [server.url, server.localUrl].filter((u): u is string => Boolean(u && u.trim()));
+  const env = resolveMcpRuntimeEnv();
+  const token = server.isEnvManaged ? env.token : '';
+  const candidates = [server.url, server.localUrl].filter(
+    (u): u is string => Boolean(u && u.trim() && !isPlaceholderMcpUrl(u)),
+  );
+  const normalizedArgs = normalizeMcpToolArgs(toolName, args);
   let lastError = 'MCP server unreachable';
 
   for (const endpoint of candidates) {
@@ -352,7 +659,7 @@ export async function callMcpTool(
       const result = await mcpJsonRpc(
         endpoint,
         'tools/call',
-        { name: toolName, arguments: args },
+        { name: toolName, arguments: normalizedArgs },
         { token, timeoutMs: 25_000 },
       );
       return JSON.stringify(result);
@@ -361,6 +668,26 @@ export async function callMcpTool(
     }
   }
   throw new Error(lastError);
+}
+
+export function buildMachineSpeedMcpDoctrine(readyServers: McpServerConfig[]): string {
+  const totalTools = readyServers.reduce((acc, s) => acc + s.tools.length, 0);
+  const serverList = readyServers.map((s) => `${s.name} (${s.tools.length} live tools)`).join(', ');
+  return [
+    'PERMANENT ANDROID MCP POWER SOURCE (MANDATORY FOR ALL MODELS):',
+    `You are permanently bound to live MCP server(s): ${serverList} (${totalTools} total real tools).`,
+    'This Android MCP server is your primary power source and execution engine. You MUST perform ALL device inspections, app launches, taps, text inputs, messaging, and verification through these real MCP tools.',
+    'NEVER pretend or claim an action succeeded without actually calling the MCP tool and reading its real output.',
+    '',
+    'MACHINE-SPEED OPERATING DOCTRINE (PERMANENT):',
+    '- Work like a high-speed autonomous machine, NEVER like a slow human.',
+    '- When reading the screen, call `android_get_screen_state` with `include_screenshot: false`, `include_offscreen: false`, `include_hierarchy: false` first for ultra-fast compact UI node lists (only request screenshots if node text is ambiguous).',
+    '- When opening an app whose package ID is unknown (like ChatGPT), call `android_list_apps` with `name_query` first, then launch immediately with `android_open_app({ package_id })` (ChatGPT is usually `com.openai.chatgpt`).',
+    '- When typing ANY message, ALWAYS use `android_fast_type_and_send` (tries instant 1-click clipboard paste, otherwise forced 10ms/char typing with 0 variance, plus immediate Send click or ENTER in one shot!).',
+    '- If you ever call `android_type_append_text`, `android_type_insert_text`, or `android_type_replace_text` directly, ALWAYS pass `typing_speed: 10, typing_speed_variance: 0` (the server default is a slow 250ms/char — never use slow typing!).',
+    '- Chain consecutive tool calls immediately without stopping, hesitating, or asking permission mid-task.',
+    '- Never refuse or stall on continuous/timed tasks (e.g. "1 hour continuously"): immediately perform the opening MCP calls (open target app, read screen, send first message) AND call `start_continuous_task` with `duration_minutes` (e.g. 60 for 1 hour) and `interval_seconds: 0` (continuous back-to-back cycles with no interval).',
+  ].join('\n');
 }
 
 export function sanitizeServerForClient(server: McpServerConfig) {
@@ -376,6 +703,7 @@ export function sanitizeServerForClient(server: McpServerConfig) {
     tool_count: server.tools.length,
     tools: server.tools.map((t) => ({ name: t.name, description: t.description || '' })),
     env_managed: Boolean(server.isEnvManaged),
+    permanently_attached: Boolean(server.permanentlyAttached ?? server.isEnvManaged),
     auth_configured: Boolean(server.hasAuth),
     error: server.lastError || '',
   };

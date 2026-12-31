@@ -157,6 +157,9 @@ async function instanceDiagnose(base, timeout) {
     } catch (err) {
         if (err && err.name === 'AbortError') throw { reason: 'timeout', host };
         if (!base) throw { reason: 'unreachable', host };
+        if (/ais-dev-.*\.run\.app/i.test(host)) {
+            throw { reason: 'private_preview', host };
+        }
         // An answer the browser withholds (no CORS) only shows as an opaque response.
         const answered = await _instanceFetch(`${base}/`, { mode: 'no-cors' }, 4000).then(() => true, () => false);
         throw { reason: answered ? 'blocked' : 'unreachable', host };

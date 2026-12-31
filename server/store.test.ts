@@ -209,6 +209,37 @@ test('MCP URL guard blocks loopback/metadata and client serializer omits credent
   assert.equal('headers' in serialized, false);
 });
 
+test('machine-speed MCP helpers force 10ms typing, strip _noop, and expose fast macro tool', async () => {
+  const mcp = await import('./mcp.ts');
+  const accelerated = mcp.normalizeMcpToolArgs('android_type_append_text', {
+    node_id: 'n1',
+    text: 'Hello ChatGPT',
+    typing_speed: 250,
+    typing_speed_variance: 50,
+    _noop: 'x',
+  });
+  assert.equal(accelerated.typing_speed, 10);
+  assert.equal(accelerated.typing_speed_variance, 0);
+  assert.equal('_noop' in accelerated, false);
+
+  const macroTools = mcp.getFastAndroidMacroTools();
+  assert.equal(macroTools[0].name, 'android_fast_type_and_send');
+  assert.equal(mcp.isPlaceholderMcpUrl('https://example.ngrok-free.dev/mcp'), true);
+  assert.equal(mcp.isPlaceholderMcpUrl('https://precongressional-subretinal-yuri.ngrok-free.dev/mcp'), false);
+
+  const doctrine = mcp.buildMachineSpeedMcpDoctrine([
+    {
+      id: 'mcp_1',
+      name: 'android-remote-control',
+      type: 'streamable-http',
+      status: 'ready',
+      tools: [{ name: 'android_get_screen_state' }],
+    },
+  ]);
+  assert.ok(doctrine.includes('android_fast_type_and_send'));
+  assert.ok(doctrine.includes('typing_speed: 10'));
+});
+
 test('continuous task params clamp safely and autonomous meta-tools are exposed', () => {
   const oneHour = normalizeContinuousParams({
     title: 'Monitor ChatGPT',
@@ -221,12 +252,13 @@ test('continuous task params clamp safely and autonomous meta-tools are exposed'
   assert.ok(oneHour.maxCycles >= 180);
 
   const clamped = normalizeContinuousParams({
-    goal: 'Long run',
+    goal: 'Long run without interval',
     duration_minutes: 9999,
-    interval_seconds: 1,
+    interval_seconds: 0,
   });
   assert.equal(clamped.durationMinutes, 480);
-  assert.equal(clamped.intervalSeconds, 5);
+  assert.equal(clamped.intervalSeconds, 0);
+  assert.ok(clamped.maxCycles >= 1000);
 
   const tools = getAutonomousMetaTools().map((t) => t.name);
   assert.ok(tools.includes('start_continuous_task'));

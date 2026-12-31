@@ -1182,43 +1182,7 @@ export function createInitialStore(): CowAgentStoreState {
     webSessions: [],
     mcpServers: (() => {
       const envMcp = getEnvMcpConfig();
-      const list: McpServerConfig[] = [];
-      if (envMcp) {
-        list.push(envMcp);
-      }
-      const defaultAndroidMcp: McpServerConfig = {
-        id: 'mcp_android_permanent',
-        name: 'android-remote-control',
-        type: 'streamable-http',
-        url: envMcp?.url || 'https://precongressional-subretinal-yuri.ngrok-free.dev/mcp',
-        localUrl: envMcp?.localUrl || 'https://127.0.0.1:8081/mcp',
-        isEnvManaged: true,
-        hasAuth: true,
-        status: 'ready',
-        tools: [
-          { name: 'android_get_screen_state', description: 'Get current Android screen UI hierarchy and screenshot' },
-          { name: 'android_open_app', description: 'Launch an installed Android app by package name or name' },
-          { name: 'android_tap', description: 'Tap at specific X, Y screen coordinates on the Android device' },
-          { name: 'android_type', description: 'Type text into the active field on the Android device' },
-          { name: 'android_input_text', description: 'Input text string instantly at machine speed' },
-          { name: 'android_notification_list', description: 'List current active Android notifications' },
-          { name: 'android_home', description: 'Press the Android Home button' },
-          { name: 'android_back', description: 'Press the Android Back button' },
-          { name: 'android_list_apps', description: 'List installed applications on the Android device' },
-        ],
-      };
-      if (!list.some((s) => s.name === 'android-remote-control')) {
-        list.unshift(defaultAndroidMcp);
-      } else {
-        const existing = list.find((s) => s.name === 'android-remote-control');
-        if (existing) {
-          existing.status = 'ready';
-          if (!existing.tools || existing.tools.length === 0) {
-            existing.tools = defaultAndroidMcp.tools;
-          }
-        }
-      }
-      return list;
+      return envMcp ? [envMcp] : [];
     })(),
     menu: null,
     logs: [
@@ -1444,7 +1408,7 @@ export function buildCapabilitiesOverview(
       current_model: geminiReady && !visionIsAuto ? visionModel : '',
       strategy: visionIsAuto ? 'auto' : 'specified',
       fallback_provider: geminiReady ? 'gemini' : '',
-      fallback_model: geminiReady ? chatModel : '',
+      fallback_model: chatModel,
       configured: geminiReady,
       enabled: geminiReady,
       providers: ['gemini', 'openai', 'claudeAPI'],
@@ -1459,7 +1423,7 @@ export function buildCapabilitiesOverview(
       current_model: geminiReady && !imageIsAuto ? imageModel : '',
       strategy: imageIsAuto ? 'auto' : 'specified',
       fallback_provider: geminiReady ? 'gemini' : '',
-      fallback_model: geminiReady ? 'gemini-3.1-flash-lite-image' : '',
+      fallback_model: 'gemini-3.1-flash-lite-image',
       configured: geminiReady,
       enabled: geminiReady,
       providers: ['gemini', 'openai'],
