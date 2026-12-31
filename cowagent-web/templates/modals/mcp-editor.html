@@ -2,11 +2,11 @@
     <div id="mcp-editor-overlay" class="fixed inset-0 bg-black/50 z-[200] hidden flex items-center justify-center">
         <div class="bg-panel rounded-2xl border border-slate-200 dark:border-white/10 shadow-xl
                     w-full max-w-xl mx-4 max-h-[88vh] flex flex-col overflow-hidden">
-            <div class="flex items-center gap-3 px-6 pt-6 pb-4">
-                <div class="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-900/20 flex items-center justify-center flex-shrink-0">
+            <div class="flex items-center gap-2.5 sm:gap-3 px-4 sm:px-6 pt-5 sm:pt-6 pb-4">
+                <div class="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-amber-50 dark:bg-amber-900/20 flex items-center justify-center flex-shrink-0">
                     <i class="fas fa-plug text-amber-500"></i>
                 </div>
-                <h3 id="mcp-editor-title" class="flex-1 min-w-0 text-base font-semibold text-slate-800 dark:text-slate-100" data-i18n="mcp_add_title">添加 MCP 工具</h3>
+                <h3 id="mcp-editor-title" class="flex-1 min-w-0 text-sm sm:text-base font-semibold text-slate-800 dark:text-slate-100 whitespace-nowrap truncate" data-i18n="mcp_add_title">添加 MCP 工具</h3>
                 <div class="cap-tabs">
                     <button type="button" class="cap-tab active" data-mcp-tab="form">
                         <i class="fas fa-list-ul text-[11px]"></i><span data-i18n="mcp_tab_form">表单</span>
@@ -17,7 +17,7 @@
                 </div>
             </div>
 
-            <div class="flex-1 overflow-y-auto px-6 pb-2">
+            <div class="flex-1 overflow-y-auto px-4 sm:px-6 pb-2">
                 <!-- Form mode -->
                 <div id="mcp-pane-form" class="space-y-4">
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -55,12 +55,38 @@
 
                     <div id="mcp-url-fields" class="space-y-4 hidden">
                         <div>
-                            <label class="cap-label" data-i18n="mcp_field_url">URL</label>
-                            <input id="mcp-field-url" type="text" class="cap-input cap-input-mono" autocomplete="off" spellcheck="false" placeholder="https://mcp.example.com/mcp">
+                            <label class="cap-label" for="mcp-field-url" data-i18n="mcp_field_url">MCP Server URL</label>
+                            <input id="mcp-field-url" type="url" class="cap-input cap-input-mono" autocomplete="off" spellcheck="false" placeholder="https://your-android-mcp.ngrok-free.dev/mcp">
+                            <p class="text-[11px] text-slate-400 dark:text-slate-500 mt-1">Public HTTPS endpoint (e.g. your Android Remote Control MCP ngrok tunnel). Credentials are encrypted server-side.</p>
                         </div>
-                        <div>
-                            <label class="cap-label" data-i18n="mcp_field_headers">请求头（每行 KEY=value）</label>
-                            <textarea id="mcp-field-headers" rows="2" class="cap-input cap-input-mono resize-y" spellcheck="false" placeholder="Authorization=Bearer YOUR_API_KEY"></textarea>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
+                            <div>
+                                <label class="cap-label" for="mcp-field-auth-type">Authentication Method</label>
+                                <div class="relative">
+                                    <select id="mcp-field-auth-type" class="cap-input bg-panel appearance-none pr-9 cursor-pointer">
+                                        <option value="none">None</option>
+                                        <option value="bearer">Bearer Token</option>
+                                        <option value="custom_header">Custom Header(s)</option>
+                                    </select>
+                                    <i class="fas fa-chevron-down text-[10px] text-slate-400 pointer-events-none absolute right-3 top-1/2 -translate-y-1/2"></i>
+                                </div>
+                            </div>
+                            <div class="flex items-center sm:pt-7">
+                                <label class="flex items-center gap-2 cursor-pointer select-none">
+                                    <input type="checkbox" id="mcp-field-permanent" class="w-4 h-4 accent-primary-500 rounded">
+                                    <span class="text-xs font-medium text-slate-600 dark:text-slate-300">Permanent Power Source</span>
+                                </label>
+                            </div>
+                        </div>
+                        <div id="mcp-bearer-wrap" class="hidden">
+                            <label class="cap-label" for="mcp-field-bearer">Bearer Token</label>
+                            <input id="mcp-field-bearer" type="password" class="cap-input cap-input-mono" autocomplete="new-password" spellcheck="false" placeholder="Enter bearer token (stored encrypted on server)">
+                            <p id="mcp-bearer-hint" class="text-[11px] text-slate-400 dark:text-slate-500 mt-1 hidden"></p>
+                        </div>
+                        <div id="mcp-headers-wrap" class="hidden">
+                            <label class="cap-label" for="mcp-field-headers" data-i18n="mcp_field_headers">Custom Headers (KEY=value per line)</label>
+                            <textarea id="mcp-field-headers" rows="2" class="cap-input cap-input-mono resize-y" spellcheck="false" placeholder="X-API-Key=your-secret-key"></textarea>
+                            <p id="mcp-headers-hint" class="text-[11px] text-slate-400 dark:text-slate-500 mt-1 hidden"></p>
                         </div>
                     </div>
 
@@ -102,19 +128,19 @@
                 <div id="mcp-test-result" class="cap-result hidden mt-4"></div>
             </div>
 
-            <div class="flex items-center gap-2 px-6 py-4 mt-2 border-t border-slate-100 dark:border-white/5">
+            <div class="flex items-center gap-2 px-4 sm:px-6 py-3.5 sm:py-4 mt-2 border-t border-slate-100 dark:border-white/5">
                 <button type="button" id="mcp-editor-test"
-                        class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium text-primary-600 dark:text-primary-400
+                        class="inline-flex items-center gap-1.5 px-2 sm:px-3 py-2 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap text-primary-600 dark:text-primary-400
                                hover:bg-primary-50 dark:hover:bg-primary-900/20 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-wait">
                     <i id="mcp-editor-test-icon" class="fas fa-plug-circle-check text-xs"></i>
                     <span data-i18n="mcp_test">测试连接</span>
                 </button>
                 <div class="flex-1"></div>
                 <button type="button" id="mcp-editor-cancel"
-                        class="px-4 py-2 rounded-lg border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 text-sm font-medium
+                        class="px-3 sm:px-4 py-2 rounded-lg border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 text-xs sm:text-sm font-medium whitespace-nowrap
                                hover:bg-slate-50 dark:hover:bg-white/5 cursor-pointer transition-colors" data-i18n="mcp_cancel">取消</button>
                 <button type="button" id="mcp-editor-save"
-                        class="px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-600 text-white text-sm font-medium
+                        class="px-3.5 sm:px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-600 text-white text-xs sm:text-sm font-medium whitespace-nowrap
                                cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed" data-i18n="mcp_save">保存</button>
             </div>
         </div>

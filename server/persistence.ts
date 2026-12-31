@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CowAgentStoreState } from './store.ts';
 import { DEFAULT_GEMINI_MODEL, normalizeGeminiModel } from './gemini.ts';
+import { decryptSecret, encryptSecret, type CredentialCryptoOptions } from './credentials.ts';
+import { DEFAULT_CAPSULE_SETTINGS, normalizeExecutionSpeed, sanitizeCapsuleSettings } from './speed.ts';
 
 const STATE_DIR = path.resolve(process.cwd(), 'data');
 const STATE_FILE = path.join(STATE_DIR, 'cowagent-state.json');
 
-export function sanitizeStateForDisk(state: CowAgentStoreState) {
+export function sanitizeStateForDisk(state: CowAgentStoreState, cryptoOpts?: CredentialCryptoOptions) {
   return {
     version: state.version,
     config: {
@@ -28,6 +30,8 @@ export function sanitizeStateForDisk(state: CowAgentStoreState) {
       tts_voice: state.config.tts_voice,
       voice_reply_mode: state.config.voice_reply_mode,
       task_settings: state.config.task_settings,
+      execution_speed: normalizeExecutionSpeed(state.config.execution_speed),
+      capsule_settings: sanitizeCapsuleSettings(state.config.capsule_settings, DEFAULT_CAPSULE_SETTINGS),
     },
     agents: state.agents,
     defaultAgentId: state.defaultAgentId,
@@ -57,17 +61,33 @@ export function sanitizeStateForDisk(state: CowAgentStoreState) {
     nextApprovalId: state.nextApprovalId,
     customMcpServers: state.mcpServers
       .filter((s) => !s.isEnvManaged)
-      .map((s) => ({
-        id: s.id,
-        name: s.name,
-        type: s.type,
-        url: s.url,
-        disabled: s.disabled,
-      })),
+      .map((s) => {
+        const encryptedToken = s.token ? encryptSecret(s.token, cryptoOpts) : '';
+        const encryptedHeaders =
+          s.customHeaders && Object.keys(s.customHeaders).length > 0
+            ? encryptSecret(JSON.stringify(s.customHeaders), cryptoOpts)
+            : '';
+        return {
+          id: s.id,
+          name: s.name,
+          type: s.type,
+          url: s.url,
+          disabled: s.permanentlyAttached ? false : Boolean(s.disabled),
+          permanentlyAttached: Boolean(s.permanentlyAttached),
+          authType: s.authType || (s.token ? 'bearer' : s.customHeaders ? 'custom_header' : 'none'),
+          hasAuth: Boolean(s.hasAuth || s.token || encryptedHeaders),
+          encryptedToken: encryptedToken || undefined,
+          encryptedHeaders: encryptedHeaders || undefined,
+        };
+      }),
   };
 }
 
-export function loadPersistedState(state: CowAgentStoreState, filePath = STATE_FILE): boolean {
+export function loadPersistedState(
+  state: CowAgentStoreState,
+  filePath = STATE_FILE,
+  cryptoOpts?: CredentialCryptoOptions,
+): boolean {
   if (!fs.existsSync(filePath)) return false;
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
@@ -75,6 +95,7 @@ export function loadPersistedState(state: CowAgentStoreState, filePath = STATE_F
     const saved = JSON.parse(raw);
 
     if (saved.config && typeof saved.config === 'object') {
+      const savedFallback = saved.config.chat_fallback;
       state.config = {
         ...state.config,
         ...saved.config,
@@ -82,8 +103,17 @@ export function loadPersistedState(state: CowAgentStoreState, filePath = STATE_F
           ...(state.config.capabilities || {}),
           ...(saved.config.capabilities || {}),
         },
+        chat_fallback:
+          savedFallback && typeof savedFallback === 'object'
+            ? {
+                ...savedFallback,
+                enabled: savedFallback.explicit_user_opt_in === true ? Boolean(savedFallback.enabled) : false,
+              }
+            : state.config.chat_fallback,
       };
       state.config.model = normalizeGeminiModel(state.config.model || DEFAULT_GEMINI_MODEL);
+      state.config.execution_speed = normalizeExecutionSpeed(saved.config.execution_speed);
+      state.config.capsule_settings = sanitizeCapsuleSettings(saved.config.capsule_settings, DEFAULT_CAPSULE_SETTINGS);
     }
 
     if (Array.isArray(saved.agents) && saved.agents.length > 0) {
@@ -139,11 +169,20 @@ export function loadPersistedState(state: CowAgentStoreState, filePath = STATE_F
       state.schedulerRuns = saved.schedulerRuns;
     }
     if (Array.isArray(saved.backgroundTasks)) {
-      state.backgroundTasks = saved.backgroundTasks.map((t: any) => ({
-        ...t,
-        // Tasks left in-flight across a process restart transition cleanly to cancelled
-        status: ['running', 'queued', 'stopping'].includes(t.status) ? 'cancelled' : t.status,
-      }));
+      const nowSec = Math.floor(Date.now() / 1000);
+      state.backgroundTasks = saved.backgroundTasks.map((t: any) => {
+        if (['running', 'queued', 'stopping'].includes(t.status)) {
+          return {
+            ...t,
+            status: 'waiting',
+            paused_at: t.paused_at || nowSec,
+            updated_at: nowSec,
+            awaiting_approval: false,
+            summary: 'Paused across server restart — click Resume to continue from last checkpoint.',
+          };
+        }
+        return t;
+      });
     }
     if (Array.isArray(saved.devices) && saved.devices.length > 0) {
       state.devices = saved.devices;
@@ -180,15 +219,34 @@ export function loadPersistedState(state: CowAgentStoreState, filePath = STATE_F
     if (Array.isArray(saved.customMcpServers)) {
       for (const s of saved.customMcpServers) {
         if (!s?.url || state.mcpServers.some((m) => m.name === s.name)) continue;
+        const perm = Boolean(s.permanentlyAttached || /android/i.test(String(s.name || '')));
+        const decryptedToken = s.encryptedToken ? decryptSecret(String(s.encryptedToken), cryptoOpts) : '';
+        let decryptedHeaders: Record<string, string> | undefined;
+        if (s.encryptedHeaders) {
+          const rawHdrs = decryptSecret(String(s.encryptedHeaders), cryptoOpts);
+          if (rawHdrs) {
+            try {
+              const parsed = JSON.parse(rawHdrs);
+              if (parsed && typeof parsed === 'object') decryptedHeaders = parsed;
+            } catch {
+              // ignore corrupt encrypted headers
+            }
+          }
+        }
+        const authType = s.authType || (decryptedToken ? 'bearer' : decryptedHeaders ? 'custom_header' : 'none');
         state.mcpServers.push({
           id: s.id || `mcp_${Date.now()}`,
           name: String(s.name),
-          type: 'streamable-http',
+          type: s.type === 'sse' ? 'sse' : 'streamable-http',
           url: String(s.url),
-          disabled: Boolean(s.disabled),
+          disabled: perm ? false : Boolean(s.disabled),
           isEnvManaged: false,
-          hasAuth: false,
-          status: s.disabled ? 'disabled' : 'pending',
+          permanentlyAttached: perm,
+          authType,
+          hasAuth: Boolean(s.hasAuth || decryptedToken || decryptedHeaders),
+          token: decryptedToken || undefined,
+          customHeaders: decryptedHeaders,
+          status: (!perm && s.disabled) ? 'disabled' : 'pending',
           tools: [],
         });
       }
@@ -199,11 +257,15 @@ export function loadPersistedState(state: CowAgentStoreState, filePath = STATE_F
   }
 }
 
-export function savePersistedState(state: CowAgentStoreState, filePath = STATE_FILE): void {
+export function savePersistedState(
+  state: CowAgentStoreState,
+  filePath = STATE_FILE,
+  cryptoOpts?: CredentialCryptoOptions,
+): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(sanitizeStateForDisk(state), null, 2), 'utf8');
+  fs.writeFileSync(tmp, JSON.stringify(sanitizeStateForDisk(state, cryptoOpts), null, 2), 'utf8');
   fs.renameSync(tmp, filePath);
 }
 

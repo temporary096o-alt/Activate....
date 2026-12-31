@@ -96,6 +96,20 @@
                                 <div id="quote-preview" class="quote-preview hidden" aria-live="polite"></div>
                                 <!-- Attachment preview: scrolls horizontally above the text -->
                                 <div id="attachment-preview" class="attachment-preview hidden"></div>
+                                <div id="chat-orchestrator-bar" class="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-100 dark:border-white/5 text-[11px] text-slate-500 dark:text-slate-400">
+                                    <div class="flex items-center gap-2 min-w-0">
+                                        <span id="chat-orch-mcp" class="inline-flex items-center gap-1.5 font-medium truncate">
+                                            <span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                                            <span>MCP: checking...</span>
+                                        </span>
+                                        <span class="text-slate-300 dark:text-slate-600">·</span>
+                                        <span id="chat-orch-model" class="font-mono truncate"></span>
+                                    </div>
+                                    <button id="chat-orch-reconnect" type="button" onclick="reconnectChatMcp(this)"
+                                            class="hidden flex-shrink-0 px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-900/20 text-amber-600 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 font-medium cursor-pointer transition-colors">
+                                        <i class="fas fa-rotate mr-1 text-[10px]"></i>Reconnect MCP
+                                    </button>
+                                </div>
 
                                 <div class="composer-identity-row">
                                     <textarea id="chat-input"

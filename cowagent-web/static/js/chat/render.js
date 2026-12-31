@@ -668,6 +668,7 @@ function createBotMessageEl(content, timestamp, requestId, msg, peer) {
             </div>
             <div class="bot-message-meta flex items-center gap-2 mt-1.5 flex-wrap">
                 <span class="text-xs text-slate-400 dark:text-slate-500">${formatTime(timestamp)}</span>
+                ${msg && msg.model ? `<span class="msg-model-badge text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/10 text-slate-500 dark:text-slate-400" title="Actual model used">${escapeHtml(msg.model)}</span>` : ''}
                 <button class="copy-msg-btn text-xs text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-400 transition-colors cursor-pointer" data-tip-float data-tooltip="${currentLang === 'zh' ? '复制' : 'Copy'}">
                     <i class="fas fa-copy"></i>
                 </button>

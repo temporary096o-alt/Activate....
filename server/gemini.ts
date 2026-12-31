@@ -1,5 +1,10 @@
 import { GoogleGenAI } from '@google/genai';
 import type { GeminiFunctionTool } from './mcp.ts';
+import {
+  canParallelizeToolBatch,
+  parseStructuredMcpCalls,
+  type SchemaValidationResult,
+} from './orchestrator.ts';
 
 export const GEMINI_CHAT_MODELS = [
   'gemini-3.5-flash-lite',
@@ -438,10 +443,10 @@ export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_FAST_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 export const DEFAULT_CHAT_FALLBACK_CHAIN: Array<{ provider: string; model: string }> = [
-  { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
   { provider: 'gemini', model: 'gemini-3-flash-preview' },
-  { provider: 'gemini', model: 'gemini-4-hydrogen' },
   { provider: 'gemini', model: 'gemini-helium' },
+  { provider: 'gemini', model: 'gemini-3.1-flash-lite-preview' },
+  { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
 ];
 
 export function buildGeminiReasoningMetadata() {
@@ -460,12 +465,19 @@ export function buildGeminiReasoningMetadata() {
   const byModel: Record<string, any> = {};
   for (const m of GEMINI_CHAT_MODELS) {
     const supportsXHigh = [
+      'gemini-3.1-pro-preview',
+      'gemini-3.1-pro-preview-customtools',
       'gemini-4-neon',
       'gemini-helium',
       'gemini-4-hydrogen',
+      'gemini-4-carbon',
     ].includes(m);
     const supportsMinimal = [
       'gemini-3.5-flash-lite',
+      'gemini-3-flash-preview',
+      'gemini-3.1-flash-lite-preview',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash',
       'gemini-helium',
     ].includes(m);
     const options = fullOptions.filter((o) => {
@@ -590,7 +602,13 @@ export function shouldFallbackModelError(err: any): boolean {
     raw.includes('high demand') ||
     raw.includes('overloaded') ||
     raw.includes('502') ||
-    raw.includes('deadline_exceeded')
+    raw.includes('deadline_exceeded') ||
+    raw.includes('timeout') ||
+    raw.includes('timed out') ||
+    raw.includes('etimedout') ||
+    raw.includes('econnreset') ||
+    raw.includes('fetch failed') ||
+    raw.includes('aborterror')
   );
 }
 
@@ -608,15 +626,86 @@ export function getModelCooldown(model: string): { until: number; reason: string
   return entry;
 }
 
+export function parseRetryAfterSeconds(err: any): number | null {
+  const raw = String(err?.message || err || '');
+  // Match Google API format: "Please retry in 53.4s" or "retry after 42s" or "retryDelay":"42s"
+  const secMatch =
+    raw.match(/please\s+retry\s+in\s+(\d+(?:\.\d+)?)\s*(ms|s|m|h)?/i) ||
+    raw.match(/retry[-_ ]?after[:\s"=]+(\d+(?:\.\d+)?)\s*(ms|s|m|h)?/i) ||
+    raw.match(/"?retryDelay"?\s*:\s*"?(\d+(?:\.\d+)?)(ms|s|m|h)?"?/i);
+  if (secMatch) {
+    const val = Number(secMatch[1]);
+    const unit = (secMatch[2] || 's').toLowerCase();
+    if (Number.isFinite(val) && val > 0) {
+      if (unit === 'ms') return Math.max(1, Math.ceil(val / 1000));
+      if (unit === 'm') return Math.ceil(val * 60);
+      if (unit === 'h') return Math.ceil(val * 3600);
+      return Math.ceil(val);
+    }
+  }
+  const headerVal = err?.headers?.get?.('retry-after') ?? err?.response?.headers?.get?.('retry-after');
+  if (headerVal) {
+    const n = Number(headerVal);
+    if (Number.isFinite(n) && n > 0) return Math.ceil(n);
+  }
+  return null;
+}
+
+export function isDailyQuotaExhaustedError(err: any): boolean {
+  const raw = String(err?.message || err || '');
+  if (raw.includes('limit: 0')) return false;
+  return /per\s*day|PerDay|daily\s+quota|RPD|requests?\s+per\s+day|limit:\s*\d+\s*requests?\s+per\s+day/i.test(raw);
+}
+
+export function isPaidOnlyQuotaError(err: any): boolean {
+  const raw = String(err?.message || err || '');
+  return /limit:\s*0\b|402\b|payment required|billing|credit/i.test(raw);
+}
+
+export function compactOldToolResults(
+  conversationInput: any[],
+  keepRecentResults = 2,
+  maxOldChars = 420,
+): any[] {
+  if (!Array.isArray(conversationInput) || conversationInput.length <= keepRecentResults * 2) {
+    return conversationInput;
+  }
+  const fnResultIndices: number[] = [];
+  for (let i = 0; i < conversationInput.length; i++) {
+    const step = conversationInput[i];
+    if (step && step.type === 'function_result' && typeof step.result === 'string') {
+      fnResultIndices.push(i);
+    }
+  }
+  if (fnResultIndices.length <= keepRecentResults) {
+    return conversationInput;
+  }
+  const cutoffSet = new Set(fnResultIndices.slice(0, fnResultIndices.length - keepRecentResults));
+  return conversationInput.map((step, idx) => {
+    if (!cutoffSet.has(idx)) return step;
+    const raw = String(step.result || '');
+    if (raw.length <= maxOldChars) return step;
+    return {
+      ...step,
+      result: `${raw.slice(0, maxOldChars)}\n...[truncated ${raw.length - maxOldChars} chars from earlier step to save TPM quota]`,
+    };
+  });
+}
+
 export function recordModelCooldown(model: string, err: any): void {
   const raw = String(err?.message || err || '');
+  const retrySec = parseRetryAfterSeconds(err);
   let ttlMs = 120_000;
   if (raw.includes('NOT_FOUND') || raw.includes('404') || raw.includes('no longer available')) {
     ttlMs = 60 * 60_000;
-  } else if (raw.includes('limit: 0') || raw.includes('per day') || raw.includes('PerDay') || raw.includes('402')) {
+  } else if (isPaidOnlyQuotaError(err) || isDailyQuotaExhaustedError(err)) {
     ttlMs = 10 * 60_000;
+  } else if (retrySec !== null) {
+    ttlMs = Math.max(5_000, Math.min(15 * 60_000, (retrySec + 2) * 1000));
   } else if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.includes('high demand')) {
     ttlMs = 90_000;
+  } else if (/timeout|timed out|etimedout|econnreset|fetch failed|aborterror/i.test(raw)) {
+    ttlMs = 30_000;
   }
   modelCooldowns.set(model, {
     until: Date.now() + ttlMs,
@@ -630,21 +719,21 @@ export function clearModelCooldownsForTest(): void {
 
 export function formatGeminiError(err: any, model: string): string {
   const raw = String(err?.message || err || 'Unknown Gemini API error');
-  const alternatives = ['gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-4-hydrogen'].filter(
+  const alternatives = ['gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview'].filter(
     (m) => m !== model,
   );
   const altHint = alternatives.slice(0, 2).map((m) => `\`${m}\``).join(' or ');
-  const isPaid = GEMINI_PAID_MODELS.has(model);
+  const isPaid = GEMINI_PAID_MODELS.has(model) || raw.includes('limit: 0');
 
-  if (raw.includes('GEMINI_API_KEY is not configured')) {
-    return `No \`GEMINI_API_KEY\` is attached in this server environment yet, so \`${model}\` cannot send a live request. Select or attach a Gemini API key in **Settings > Secrets** (a billing-enabled key is required for paid models like \`gemini-4-neon\`, \`gemini-4-carbon\`, image, video, and Lyria models).`;
-  }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429') || raw.includes('402')) {
+  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429') || raw.includes('402') || raw.includes('limit: 0')) {
     const tierNote = isPaid
-      ? `\`${model}\` requires a billing-enabled API key in **Settings > Secrets**.`
-      : `Your current API key hit its rate limit on \`${model}\`. Switch to another model below the composer for instant responses.`;
+      ? `\`${model}\` requires a billing-enabled API key (paid tier, \`limit: 0\` on Free Tier). Attach a billed key in **Settings > Secrets** or pick ${altHint}.`
+      : `Your current Free Tier API key exhausted its rate limit / quota on \`${model}\`. Wait for the reset window shown above, attach a billed key in **Settings > Secrets**, or switch to ${altHint} for immediate responses.`;
     const detail = raw.replace(/\s+/g, ' ').trim();
     return `Model status notice for \`${model}\`: ${detail}\n\n${tierNote}`;
+  }
+  if (/TimeoutError|aborted due to timeout|timed out/i.test(raw)) {
+    return `Request to \`${model}\` timed out waiting for the Gemini API response. Try again, disable extended thinking, or switch to ${altHint}.`;
   }
   if (raw.includes('PERMISSION_DENIED') || raw.includes('403') || raw.includes('API_KEY_INVALID')) {
     return `Gemini API key rejected (403/400) for \`${model}\`. Check the API key configured in **Settings > Secrets**.`;
@@ -655,27 +744,33 @@ export function formatGeminiError(err: any, model: string): string {
   return raw;
 }
 
+export function supportsThinkingLevel(model: string): boolean {
+  return !model.startsWith('gemini-2.5-') && !model.startsWith('gemini-robotics-');
+}
+
 export function sanitizeThinkingLevel(
   model: string,
   requested?: string,
 ): 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | undefined {
+  if (!supportsThinkingLevel(model)) return undefined;
   const level = String(requested || '').toLowerCase();
   if (!['minimal', 'low', 'medium', 'high', 'xhigh'].includes(level)) return undefined;
   const xhighModels = [
+    'gemini-3.1-pro-preview',
+    'gemini-3.1-pro-preview-customtools',
     'gemini-4-neon',
+    'gemini-4-carbon',
     'gemini-helium',
     'gemini-4-hydrogen',
   ];
   const minimalModels = [
     'gemini-3.5-flash-lite',
+    'gemini-3-flash-preview',
+    'gemini-3.1-flash-lite-preview',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
     'gemini-helium',
   ];
-  const thinkingSupportedModels = new Set<string>([
-    ...GEMINI_CHAT_MODELS,
-  ]);
-  if (!thinkingSupportedModels.has(model)) {
-    return undefined;
-  }
   if (level === 'xhigh' && !xhighModels.includes(model)) {
     return 'high';
   }
@@ -685,6 +780,39 @@ export function sanitizeThinkingLevel(
   return level as 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 }
 
+export function getDefaultFastThinkingLevel(
+  model: string,
+): 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | undefined {
+  return sanitizeThinkingLevel(model, 'minimal');
+}
+
+export function dedupeGeminiTools(tools?: GeminiFunctionTool[]): GeminiFunctionTool[] {
+  const deduped: GeminiFunctionTool[] = [];
+  const seen = new Set<string>();
+  for (const t of tools || []) {
+    if (!t?.name || seen.has(t.name)) continue;
+    seen.add(t.name);
+    deduped.push(t);
+  }
+  return deduped;
+}
+
+export function filterCleanGeminiHistory(
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  return (history || []).filter((msg) => {
+    const text = (msg?.content || '').trim();
+    if (!text) return false;
+    if (
+      msg.role === 'assistant' &&
+      (/^\[CowAgent AI Engine/i.test(text) || /^Model status notice for `/i.test(text))
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
 export interface StreamTurnOptions {
   model?: string;
   thinkingLevel?: string;
@@ -692,6 +820,7 @@ export interface StreamTurnOptions {
   systemInstruction: string;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   tools?: GeminiFunctionTool[];
+  validateToolArgs?: (name: string, args: Record<string, any>) => SchemaValidationResult;
   executeTool?: (name: string, args: Record<string, any>) => Promise<string>;
   onToolStart?: (toolName: string, args: Record<string, any>) => void;
   onToolEnd?: (toolName: string, resultPreview: string, ok: boolean) => void;
@@ -703,12 +832,21 @@ export interface StreamTurnOptions {
 export interface StreamTurnResult {
   text: string;
   model: string;
+  toolsExecuted: string[];
+  usedStructuredFallback: boolean;
   usage: {
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
   };
 }
+
+const NON_STREAMING_INTERACTION_MODELS = new Set<string>([
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+]);
 
 export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamTurnResult> {
   const ai = getGeminiClient();
@@ -717,48 +855,49 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
   }
 
   const model = normalizeGeminiModel(opts.model);
-
-  // Route image generation models properly when invoked from chat
-  if ((GEMINI_IMAGE_MODELS as readonly string[]).includes(model)) {
-    const interaction: any = await ai.interactions.create(
-      {
-        model,
-        input: opts.prompt,
-        response_format: { type: 'image' },
-        store: false,
-      },
-      { maxRetries: 0 },
-    );
-    const img = interaction?.output_image;
-    const text = img?.data
-      ? `![Generated by ${model}](data:${img.mime_type || 'image/png'};base64,${img.data})`
-      : String(interaction?.output_text || `No image returned by \`${model}\`.`);
-    opts.onDelta(text);
-    return {
-      text,
-      model,
-      usage: { prompt_tokens: Math.max(1, Math.ceil(opts.prompt.length / 4)), completion_tokens: 1, total_tokens: Math.max(2, Math.ceil(opts.prompt.length / 4) + 1) },
-    };
-  }
-
-  // Route TTS models through v1beta audio client when invoked from chat
-  if ((GEMINI_TTS_MODELS as readonly string[]).includes(model)) {
-    const tts = await synthesizeGeminiSpeech({ text: opts.prompt, model });
-    const text = `Generated speech with \`${tts.model}\` (voice: **${tts.voice}**).\n\n<audio controls src="data:${tts.mimeType};base64,${tts.wavBase64}"></audio>`;
-    opts.onDelta(text);
-    return {
-      text,
-      model: tts.model,
-      usage: { prompt_tokens: Math.max(1, Math.ceil(opts.prompt.length / 4)), completion_tokens: 1, total_tokens: Math.max(2, Math.ceil(opts.prompt.length / 4) + 1) },
-    };
-  }
-
-  const thinkingLevel = sanitizeThinkingLevel(model, opts.thinkingLevel);
+  const thinkingLevel = opts.thinkingLevel
+    ? sanitizeThinkingLevel(model, opts.thinkingLevel)
+    : getDefaultFastThinkingLevel(model);
   const generationConfig = thinkingLevel ? { thinking_level: thinkingLevel } : undefined;
+  const isDeepReasoningModel =
+    model === 'gemini-helium' ||
+    model === 'gemini-4-hydrogen' ||
+    model === 'gemini-4-neon' ||
+    model === 'gemini-4-carbon' ||
+    model === 'gemini-3.8-flash' ||
+    model === 'gemini-3.7-flash' ||
+    model.startsWith('gemini-3.1-pro');
+  const turnTimeoutMs = isDeepReasoningModel ? 55_000 : 35_000;
 
+  const invokeInteraction = async (
+    payload: Record<string, any>,
+    timeoutMs: number,
+  ): Promise<any> => {
+    try {
+      return await ai.interactions.create(payload as any, { maxRetries: 0, timeout: timeoutMs });
+    } catch (err: any) {
+      const msg = String(err?.message || err || '');
+      // Never switch models — retry the EXACT same model without thinking_level if rejected
+      if (
+        payload.generation_config?.thinking_level &&
+        /thinking[_ ]?level|THINKING_LEVEL_MINIMAL|not supported for this model/i.test(msg)
+      ) {
+        const retryPayload = { ...payload };
+        delete retryPayload.generation_config;
+        return await ai.interactions.create(retryPayload as any, { maxRetries: 0, timeout: timeoutMs });
+      }
+      // Retry once on transient 503 high demand on the exact same model
+      if (/503|UNAVAILABLE|high demand/i.test(msg) && !opts.signal?.aborted) {
+        await new Promise((r) => setTimeout(r, 450));
+        return await ai.interactions.create(payload as any, { maxRetries: 0, timeout: timeoutMs });
+      }
+      throw err;
+    }
+  };
+
+  const cleanHistory = filterCleanGeminiHistory(opts.history);
   const baseInput: any[] = [];
-  for (const msg of opts.history.slice(-12)) {
-    if (!msg.content?.trim()) continue;
+  for (const msg of cleanHistory.slice(-12)) {
     baseInput.push({
       type: msg.role === 'user' ? 'user_input' : 'model_output',
       content: [{ type: 'text', text: msg.content }],
@@ -769,73 +908,150 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
     content: [{ type: 'text', text: opts.prompt }],
   });
 
-  const hasTools = Boolean(opts.tools && opts.tools.length > 0 && opts.executeTool);
+  const dedupedTools = dedupeGeminiTools(opts.tools);
+  const hasTools = Boolean(dedupedTools.length > 0 && opts.executeTool);
+  const allowedToolNames = new Set(dedupedTools.map((t) => t.name));
 
   if (hasTools) {
     let conversationInput: any[] = [...baseInput];
     const maxRounds = Math.max(1, Math.min(30, opts.maxToolRounds ?? 18));
     let finalText = '';
-    let executedToolsCount = 0;
+    const toolsExecuted: string[] = [];
+    let usedStructuredFallback = false;
+
+    const runSingleToolCall = async (toolName: string, rawArgs: Record<string, any>) => {
+      let effectiveArgs = rawArgs;
+      if (opts.validateToolArgs) {
+        const validation = opts.validateToolArgs(toolName, rawArgs);
+        effectiveArgs = validation.coercedArgs;
+        if (!validation.valid) {
+          const errText = JSON.stringify({
+            error: `Argument validation failed for "${toolName}": ${validation.errors.join(' ')}`,
+          });
+          opts.onToolStart?.(toolName, rawArgs);
+          opts.onToolEnd?.(toolName, errText, false);
+          return { ok: false, output: errText, counted: false };
+        }
+      }
+      opts.onToolStart?.(toolName, effectiveArgs);
+      toolsExecuted.push(toolName);
+      try {
+        const output = await opts.executeTool!(toolName, effectiveArgs);
+        opts.onToolEnd?.(toolName, output.slice(0, 600), true);
+        return { ok: true, output, counted: true };
+      } catch (err: any) {
+        const errText = JSON.stringify({ error: err?.message || String(err) });
+        opts.onToolEnd?.(toolName, errText, false);
+        return { ok: false, output: errText, counted: true };
+      }
+    };
 
     for (let round = 0; round < maxRounds; round++) {
       if (opts.signal?.aborted) break;
-      const interaction: any = await ai.interactions.create(
+      const interaction: any = await invokeInteraction(
         {
           model,
           input: conversationInput,
           system_instruction: opts.systemInstruction,
-          tools: opts.tools,
+          tools: dedupedTools,
           ...(generationConfig ? { generation_config: generationConfig } : {}),
           store: false,
         },
-        { maxRetries: 0 },
+        turnTimeoutMs,
       );
 
       const steps: any[] = Array.isArray(interaction.steps) ? interaction.steps : [];
-      const calls = steps.filter((s) => s.type === 'function_call');
+      const nativeCalls = steps.filter((s) => s.type === 'function_call');
 
-      if (calls.length === 0) {
-        finalText = interaction.output_text || '';
+      if (nativeCalls.length === 0) {
+        const rawOut = String(interaction.output_text || '');
+        const structuredCalls = parseStructuredMcpCalls(rawOut, allowedToolNames);
+        if (structuredCalls.length > 0) {
+          usedStructuredFallback = true;
+          const structuredOutputs: string[] = [];
+          const canParallel = canParallelizeToolBatch(structuredCalls.map((c) => c.name));
+          if (canParallel) {
+            const batchResults = await Promise.all(
+              structuredCalls.map((sc) => runSingleToolCall(sc.name, sc.arguments)),
+            );
+            structuredCalls.forEach((sc, idx) => {
+              structuredOutputs.push(
+                `[${sc.name}] ${batchResults[idx].ok ? 'OK' : 'ERROR'}: ${batchResults[idx].output.slice(0, 6000)}`,
+              );
+            });
+          } else {
+            for (const sc of structuredCalls) {
+              if (opts.signal?.aborted) break;
+              const res = await runSingleToolCall(sc.name, sc.arguments);
+              structuredOutputs.push(`[${sc.name}] ${res.ok ? 'OK' : 'ERROR'}: ${res.output.slice(0, 6000)}`);
+            }
+          }
+          conversationInput = [
+            ...conversationInput,
+            { type: 'model_output', content: [{ type: 'text', text: rawOut }] },
+            {
+              type: 'user_input',
+              content: [
+                {
+                  type: 'text',
+                  text: `MCP TOOL EXECUTION RESULTS:\n${structuredOutputs.join('\n')}\n\nContinue with the next tool call or summarize the completed result clearly.`,
+                },
+              ],
+            },
+          ];
+          continue;
+        }
+        finalText = rawOut;
         break;
       }
 
+      const callNames = nativeCalls.map((c) => String(c.name || ''));
       const resultSteps: any[] = [];
-      for (const call of calls) {
-        if (opts.signal?.aborted) break;
-        const toolName = String(call.name || '');
-        const toolArgs = call.arguments && typeof call.arguments === 'object' ? call.arguments : {};
-        opts.onToolStart?.(toolName, toolArgs);
-        executedToolsCount += 1;
-        try {
-          const output = await opts.executeTool!(toolName, toolArgs);
-          opts.onToolEnd?.(toolName, output.slice(0, 600), true);
+      if (canParallelizeToolBatch(callNames)) {
+        const batchResults = await Promise.all(
+          nativeCalls.map((call) =>
+            runSingleToolCall(
+              String(call.name || ''),
+              call.arguments && typeof call.arguments === 'object' ? call.arguments : {},
+            ),
+          ),
+        );
+        nativeCalls.forEach((call, idx) => {
           resultSteps.push({
             type: 'function_result',
             call_id: call.id,
-            name: toolName,
-            result: output.slice(0, 16_000),
+            name: String(call.name || ''),
+            result: batchResults[idx].output.slice(0, 16_000),
           });
-        } catch (err: any) {
-          const errText = JSON.stringify({ error: err?.message || String(err) });
-          opts.onToolEnd?.(toolName, errText, false);
+        });
+      } else {
+        for (const call of nativeCalls) {
+          if (opts.signal?.aborted) break;
+          const toolName = String(call.name || '');
+          const toolArgs = call.arguments && typeof call.arguments === 'object' ? call.arguments : {};
+          const res = await runSingleToolCall(toolName, toolArgs);
           resultSteps.push({
             type: 'function_result',
             call_id: call.id,
             name: toolName,
-            result: errText,
+            result: res.output.slice(0, 16_000),
           });
         }
       }
 
-      conversationInput = [...conversationInput, ...steps, ...resultSteps];
+      conversationInput = compactOldToolResults(
+        [...conversationInput, ...steps, ...resultSteps],
+        2,
+        420,
+      );
       if (round === maxRounds - 1 && interaction.output_text) {
         finalText = interaction.output_text;
       }
     }
 
-    if (!finalText && executedToolsCount > 0 && !opts.signal?.aborted) {
+    if (!finalText && toolsExecuted.length > 0 && !opts.signal?.aborted) {
       try {
-        const closing: any = await ai.interactions.create(
+        const closing: any = await invokeInteraction(
           {
             model,
             input: [
@@ -849,11 +1065,11 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
             ...(generationConfig ? { generation_config: generationConfig } : {}),
             store: false,
           },
-          { maxRetries: 0 },
+          turnTimeoutMs,
         );
         finalText = closing?.output_text || '';
       } catch {
-        finalText = `Executed ${executedToolsCount} real MCP tool call(s) on \`${model}\`.`;
+        finalText = `Executed ${toolsExecuted.length} real MCP tool call(s) on \`${model}\`.`;
       }
     }
 
@@ -866,6 +1082,8 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
     return {
       text: finalText,
       model,
+      toolsExecuted,
+      usedStructuredFallback,
       usage: {
         prompt_tokens: approxPromptTokens,
         completion_tokens: approxCompletionTokens,
@@ -874,24 +1092,41 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
     };
   }
 
-  const stream = await ai.interactions.create(
-    {
-      model,
-      input: baseInput.length === 1 ? opts.prompt : baseInput,
-      system_instruction: opts.systemInstruction,
-      ...(generationConfig ? { generation_config: generationConfig } : {}),
-      stream: true,
-      store: false,
-    },
-    { maxRetries: 0 },
-  );
-
   let fullText = '';
-  for await (const event of stream) {
-    if (opts.signal?.aborted) break;
-    if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-      fullText += event.delta.text;
-      opts.onDelta(event.delta.text);
+  if (NON_STREAMING_INTERACTION_MODELS.has(model)) {
+    const interaction: any = await invokeInteraction(
+      {
+        model,
+        input: baseInput.length === 1 ? opts.prompt : baseInput,
+        system_instruction: opts.systemInstruction,
+        ...(generationConfig ? { generation_config: generationConfig } : {}),
+        store: false,
+      },
+      turnTimeoutMs,
+    );
+    fullText = String(interaction?.output_text || '');
+    if (fullText) {
+      opts.onDelta(fullText);
+    }
+  } else {
+    const stream = await invokeInteraction(
+      {
+        model,
+        input: baseInput.length === 1 ? opts.prompt : baseInput,
+        system_instruction: opts.systemInstruction,
+        ...(generationConfig ? { generation_config: generationConfig } : {}),
+        stream: true,
+        store: false,
+      },
+      turnTimeoutMs,
+    );
+
+    for await (const event of stream) {
+      if (opts.signal?.aborted) break;
+      if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+        fullText += event.delta.text;
+        opts.onDelta(event.delta.text);
+      }
     }
   }
 
@@ -901,6 +1136,8 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
   return {
     text: fullText,
     model,
+    toolsExecuted: [],
+    usedStructuredFallback: false,
     usage: {
       prompt_tokens: approxPromptTokens,
       completion_tokens: approxCompletionTokens,
@@ -909,19 +1146,234 @@ export async function streamGeminiTurn(opts: StreamTurnOptions): Promise<StreamT
   };
 }
 
+export interface ModelRuntimeHealth {
+  probe_status: 'unknown' | 'available' | 'rate_limited' | 'paid_required' | 'unavailable' | 'error';
+  tier_status?: 'unknown' | 'available_free' | 'rate_limited_rpm_tpm' | 'daily_quota_used' | 'paid_required' | 'unavailable' | 'error';
+  retry_after_seconds?: number | null;
+  probe_latency_ms: number | null;
+  probe_error: string;
+  last_checked_at: number | null;
+}
+
+export interface DiscoveredModelCapability {
+  model_id: string;
+  alias: string;
+  capabilities: string[];
+  native_tool_calling: boolean;
+  structured_fallback: boolean;
+  streaming_mode: 'streaming' | 'non_streaming';
+  thinking_levels: string[];
+  multimodal_vision: boolean;
+  paid_tier_required: boolean;
+  available_via_api_list: boolean;
+  probe_status: ModelRuntimeHealth['probe_status'];
+  tier_status: NonNullable<ModelRuntimeHealth['tier_status']>;
+  retry_after_seconds: number | null;
+  probe_latency_ms: number | null;
+  probe_error: string;
+  last_checked_at: number | null;
+}
+
+const modelHealthMap = new Map<string, ModelRuntimeHealth>();
+let lastApiListModels = new Set<string>();
+let lastDiscoveryAt = 0;
+
+export function classifyProbeError(err: any): ModelRuntimeHealth['probe_status'] {
+  const raw = String(err?.message || err || '').toLowerCase();
+  if (raw.includes('limit: 0') || raw.includes('402') || raw.includes('billing') || raw.includes('credit')) {
+    return 'paid_required';
+  }
+  if (raw.includes('resource_exhausted') || raw.includes('429') || raw.includes('quota') || raw.includes('rate limit')) {
+    return 'rate_limited';
+  }
+  if (raw.includes('not_found') || raw.includes('404') || raw.includes('no longer available')) return 'unavailable';
+  return 'error';
+}
+
+export function classifyTierStatus(
+  ok: boolean,
+  err?: any,
+  modelPaid = false,
+): NonNullable<ModelRuntimeHealth['tier_status']> {
+  if (ok) return 'available_free';
+  if (!err) return modelPaid ? 'paid_required' : 'unknown';
+  if (isPaidOnlyQuotaError(err)) return 'paid_required';
+  if (isDailyQuotaExhaustedError(err)) return 'daily_quota_used';
+  const status = classifyProbeError(err);
+  if (status === 'rate_limited') return 'rate_limited_rpm_tpm';
+  if (status === 'paid_required') return 'paid_required';
+  if (status === 'unavailable') return 'unavailable';
+  return 'error';
+}
+
+export function markModelHealth(
+  model: string,
+  ok: boolean,
+  err?: any,
+  latencyMs?: number,
+): void {
+  const id = normalizeGeminiModel(model);
+  const status = ok ? 'available' : classifyProbeError(err);
+  const tierStatus = classifyTierStatus(ok, err, GEMINI_PAID_MODELS.has(id));
+  const retryAfter = ok ? null : parseRetryAfterSeconds(err);
+  modelHealthMap.set(id, {
+    probe_status: status,
+    tier_status: tierStatus,
+    retry_after_seconds: retryAfter,
+    probe_latency_ms: typeof latencyMs === 'number' ? Math.max(1, Math.round(latencyMs)) : null,
+    probe_error: ok ? '' : String(err?.message || err || 'Error').replace(/\s+/g, ' ').trim().slice(0, 220),
+    last_checked_at: Math.floor(Date.now() / 1000),
+  });
+}
+
+export function getCachedGeminiCapabilities(): DiscoveredModelCapability[] {
+  const reasoningMeta = buildGeminiReasoningMetadata();
+  const seen = new Set<string>();
+  const rows: DiscoveredModelCapability[] = [];
+
+  const buildRow = (
+    modelId: string,
+    alias: string,
+    capabilities: string[],
+    paid: boolean,
+  ): DiscoveredModelCapability => {
+    const health = modelHealthMap.get(modelId);
+    const thinkingCfg = reasoningMeta.reasoning_by_model[modelId];
+    const isChatOrAgent = capabilities.includes('text') || capabilities.includes('agent');
+    const isPaid = paid || GEMINI_PAID_MODELS.has(modelId);
+    return {
+      model_id: modelId,
+      alias,
+      capabilities,
+      native_tool_calling: isChatOrAgent,
+      structured_fallback: isChatOrAgent,
+      streaming_mode: NON_STREAMING_INTERACTION_MODELS.has(modelId) ? 'non_streaming' : 'streaming',
+      thinking_levels: thinkingCfg?.options ? thinkingCfg.options.map((o: any) => String(o.value)) : [],
+      multimodal_vision: capabilities.includes('vision'),
+      paid_tier_required: isPaid,
+      available_via_api_list: lastApiListModels.has(modelId),
+      probe_status: health?.probe_status || 'unknown',
+      tier_status: health?.tier_status || (isPaid ? 'paid_required' : 'unknown'),
+      retry_after_seconds: health?.retry_after_seconds ?? null,
+      probe_latency_ms: health?.probe_latency_ms ?? null,
+      probe_error: health?.probe_error || '',
+      last_checked_at: health?.last_checked_at ?? null,
+    };
+  };
+
+  for (const def of GEMINI_ALL_MODEL_DEFS) {
+    seen.add(def.name);
+    rows.push(buildRow(def.name, def.alias || def.name, def.capabilities, Boolean(def.paid)));
+  }
+  for (const discoveredId of lastApiListModels) {
+    if (seen.has(discoveredId)) continue;
+    seen.add(discoveredId);
+    rows.push(buildRow(discoveredId, `${discoveredId} — Live Discovered`, ['text'], GEMINI_PAID_MODELS.has(discoveredId)));
+  }
+  return rows;
+}
+
+export async function discoverGeminiCapabilities(opts?: {
+  probe?: boolean;
+  models?: string[];
+  force?: boolean;
+}): Promise<{
+  configured: boolean;
+  discovered_at: number;
+  api_listed_count: number;
+  capabilities: DiscoveredModelCapability[];
+  error?: string;
+}> {
+  const ai = getGeminiClient();
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!ai) {
+    return {
+      configured: false,
+      discovered_at: nowSec,
+      api_listed_count: 0,
+      capabilities: getCachedGeminiCapabilities(),
+      error: 'GEMINI_API_KEY is not configured in the server environment.',
+    };
+  }
+
+  let listError = '';
+  if (opts?.force || Date.now() - lastDiscoveryAt > 60_000 || lastApiListModels.size === 0) {
+    try {
+      const nextListed = new Set<string>();
+      const pager: any = await (ai as any).models.list();
+      if (pager && typeof pager[Symbol.asyncIterator] === 'function') {
+        for await (const item of pager) {
+          const clean = String(item?.name || '').replace(/^models\//, '').trim();
+          if (clean) nextListed.add(clean);
+        }
+      } else if (Array.isArray(pager?.models)) {
+        for (const item of pager.models) {
+          const clean = String(item?.name || '').replace(/^models\//, '').trim();
+          if (clean) nextListed.add(clean);
+        }
+      }
+      if (nextListed.size > 0) {
+        lastApiListModels = nextListed;
+      }
+      lastDiscoveryAt = Date.now();
+    } catch (err: any) {
+      listError = String(err?.message || err || 'Model listing error').slice(0, 220);
+    }
+  }
+
+  if (opts?.probe) {
+    const targets = (opts.models?.length ? opts.models : [...GEMINI_CHAT_MODELS]).map((m) => normalizeGeminiModel(m));
+    const uniqueTargets = Array.from(new Set(targets)).slice(0, 16);
+    for (let i = 0; i < uniqueTargets.length; i += 3) {
+      const slice = uniqueTargets.slice(i, i + 3);
+      await Promise.all(
+        slice.map(async (modelId) => {
+          const startedAt = Date.now();
+          try {
+            const lvl = getDefaultFastThinkingLevel(modelId);
+            await ai.interactions.create(
+              {
+                model: modelId,
+                input: 'Reply with OK.',
+                ...(lvl ? { generation_config: { thinking_level: lvl } } : {}),
+                store: false,
+              },
+              { maxRetries: 0, timeout: modelId === 'gemini-4-hydrogen' ? 20_000 : 12_000 },
+            );
+            markModelHealth(modelId, true, undefined, Date.now() - startedAt);
+          } catch (err: any) {
+            markModelHealth(modelId, false, err, Date.now() - startedAt);
+          }
+        }),
+      );
+    }
+  }
+
+  return {
+    configured: true,
+    discovered_at: nowSec,
+    api_listed_count: lastApiListModels.size,
+    capabilities: getCachedGeminiCapabilities(),
+    ...(listError ? { error: listError } : {}),
+  };
+}
+
 export async function runGeminiWithFallback(
   opts: StreamTurnOptions & {
     fallbackChain?: Array<{ provider: string; model: string }>;
     fallbackEnabled?: boolean;
     onModelFallback?: (nextModel: string, reason: string) => void;
+    _turnRunner?: typeof streamGeminiTurn;
   },
 ): Promise<StreamTurnResult> {
-  if (!isGeminiConfigured()) {
+  const runTurn = opts._turnRunner || streamGeminiTurn;
+  if (!opts._turnRunner && !isGeminiConfigured()) {
     throw new Error('GEMINI_API_KEY is not configured in the server environment. Add your Gemini API key in Settings > Secrets to enable real Gemini responses across all models.');
   }
 
   const primaryModel = normalizeGeminiModel(opts.model);
-  const useFallback = opts.fallbackEnabled !== false;
+  // Strict isolation by default: NEVER silently swap to another model unless fallbackEnabled === true
+  const useFallback = opts.fallbackEnabled === true;
   const fallbackModels = useFallback
     ? (opts.fallbackChain?.length ? opts.fallbackChain : DEFAULT_CHAT_FALLBACK_CHAIN)
         .filter((item) => !item.provider || item.provider === 'gemini')
@@ -944,27 +1396,30 @@ export async function runGeminiWithFallback(
     if (i > 0 && getModelCooldown(candidate)) {
       continue;
     }
+    const startedAt = Date.now();
     try {
       if (i > 0) {
         opts.onModelFallback?.(candidate, String(lastErr?.message || lastErr || 'fallback').slice(0, 180));
       }
-      const res = await streamGeminiTurn({
+      const res = await runTurn({
         ...opts,
         model: candidate,
         onDelta: wrappedOnDelta,
       });
+      markModelHealth(candidate, true, undefined, Date.now() - startedAt);
       return res;
     } catch (err: any) {
       lastErr = err;
+      markModelHealth(candidate, false, err, Date.now() - startedAt);
       if (opts.signal?.aborted) throw err;
-      if (emittedAnyDelta || !shouldFallbackModelError(err)) {
+      if (!useFallback || emittedAnyDelta || !shouldFallbackModelError(err)) {
         throw err;
       }
       recordModelCooldown(candidate, err);
     }
   }
 
-  throw lastErr || new Error(`All Gemini models failed starting from ${primaryModel}.`);
+  throw lastErr || new Error(`Gemini model ${primaryModel} failed.`);
 }
 
 export async function optimizePromptText(prompt: string, model = DEFAULT_GEMINI_MODEL): Promise<string> {

@@ -238,13 +238,15 @@
 .dark .board-card-title { color: rgb(var(--cw-slate-200)); }
 .board-card-sub {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 2px 6px;
     margin-top: 6px;
     font-size: 11px;
     color: rgb(var(--cw-slate-400));
     min-width: 0;
 }
+.board-card-sub > span { white-space: nowrap; }
 .board-card-sub .sep { color: rgb(var(--cw-slate-300)); }
 .dark .board-card-sub .sep { color: rgb(var(--cw-slate-600)); }
 .board-card-sub i { font-size: 10px; }

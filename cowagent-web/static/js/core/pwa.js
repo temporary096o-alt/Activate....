@@ -116,6 +116,22 @@
         return false;
     }
 
+    function showUpdateToast(worker) {
+        if (document.getElementById('pwa-update-toast')) return;
+        const toast = document.createElement('div');
+        toast.id = 'pwa-update-toast';
+        toast.className = 'fixed bottom-4 right-4 z-[220] flex items-center gap-3 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs shadow-xl border border-white/10';
+        toast.innerHTML = '<span>New CowAgent update available</span><button type="button" id="pwa-update-reload" class="px-2.5 py-1 rounded-lg bg-primary-500 hover:bg-primary-600 font-medium cursor-pointer">Reload</button>';
+        document.body.appendChild(toast);
+        const btn = document.getElementById('pwa-update-reload');
+        if (btn) {
+            btn.addEventListener('click', () => {
+                try { worker.postMessage({ type: 'SKIP_WAITING' }); } catch (_) {}
+                location.reload();
+            });
+        }
+    }
+
     async function registerPwaServiceWorker() {
         if (!('serviceWorker' in navigator)) return null;
         if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
@@ -133,7 +149,7 @@
                 if (!installing) return;
                 installing.addEventListener('statechange', () => {
                     if (installing.state === 'installed' && navigator.serviceWorker.controller) {
-                        installing.postMessage({ type: 'SKIP_WAITING' });
+                        showUpdateToast(installing);
                     }
                 });
             });
@@ -160,7 +176,10 @@
             updateInstallUI();
         });
 
-        window.addEventListener('online', updateOfflineUI);
+        window.addEventListener('online', () => {
+            updateOfflineUI();
+            window.dispatchEvent(new CustomEvent('cowagent:reconnected'));
+        });
         window.addEventListener('offline', updateOfflineUI);
 
         if (window.matchMedia) {

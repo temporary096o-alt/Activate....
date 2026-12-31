@@ -4,7 +4,7 @@
      API endpoints, SSE streams (/stream, /api/logs), and auth endpoints Network-Only.
    - Leaves remote instance routing (/instance-sw.js + cow-instance CacheStorage) untouched. */
 
-const CACHE_VERSION = 'v1';
+const CACHE_VERSION = 'v2';
 const SHELL_CACHE = `cowagent-shell-${CACHE_VERSION}`;
 const RUNTIME_CACHE = `cowagent-assets-${CACHE_VERSION}`;
 const PRESERVE_PREFIX = 'cow-instance';
@@ -30,6 +30,7 @@ const CORE_PRECACHE_URLS = [
 const NETWORK_ONLY_PREFIXES = [
     '/api/',
     '/auth/',
+    '/downloads/',
     '/.well-known/',
     '/uploads/',
     '/preview/',

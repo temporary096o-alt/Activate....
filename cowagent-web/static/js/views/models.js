@@ -51,14 +51,7 @@ const MODELS_PROVIDER_LOGO_DARK_INVERT = new Set([
     'custom',     // single-color slider glyph
 ]);
 
-let modelsState = {
-    providers: [],
-    capabilities: {},
-    geminiConfigured: false,
-    mcpPowerSource: null,
-    previewCategory: 'all',
-    previewSearch: '',
-};
+let modelsState = { providers: [], capabilities: {} };
 let chatEffortConfig = null;
 let chatEffortDraft = '';
 
@@ -94,8 +87,7 @@ function loadModelsView(opts) {
         }
         modelsState.providers = data.providers || [];
         modelsState.capabilities = data.capabilities || {};
-        modelsState.geminiConfigured = !!data.gemini_configured;
-        modelsState.mcpPowerSource = data.mcp_power_source || (config && config.mcp_power_source) || null;
+        modelsState.discovered = data.discovered_capabilities || null;
         renderModelsView();
         loading.classList.add('hidden');
         content.classList.remove('hidden');
@@ -113,7 +105,6 @@ function renderModelsView() {
     const container = document.getElementById('models-content');
     container.innerHTML = '';
     container.appendChild(renderVendorsSection());
-    container.appendChild(renderGeminiPreviewCatalogSection());
     MODELS_CAPABILITY_DEFS.forEach(def => container.appendChild(renderCapabilityCard(def)));
 }
 
@@ -130,18 +121,25 @@ function renderVendorsSection() {
     const wrap = document.createElement('div');
     wrap.className = 'bg-panel rounded-xl border border-slate-200 dark:border-white/10 p-6';
 
-    // Show configured providers, built-in preview providers (Gemini), and custom endpoints.
-    const configured = modelsState.providers.filter(p => p.configured || p.preview_ready || isCustomProviderCard(p));
+    // Custom providers always show once created (even without an api key,
+    // e.g. a local vLLM/Ollama endpoint); built-in vendors show when configured.
+    const configured = modelsState.providers.filter(p => p.configured || isCustomProviderCard(p));
 
     const header = `
-        <div class="flex items-start gap-3 mb-5">
-            <div class="w-9 h-9 rounded-lg bg-primary-50 dark:bg-primary-900/30 flex items-center justify-center flex-shrink-0">
-                <i class="fas fa-key text-primary-500 text-sm"></i>
+        <div class="flex items-start justify-between gap-3 mb-5">
+            <div class="flex items-start gap-3 min-w-0">
+                <div class="w-9 h-9 rounded-lg bg-primary-50 dark:bg-primary-900/30 flex items-center justify-center flex-shrink-0">
+                    <i class="fas fa-key text-primary-500 text-sm"></i>
+                </div>
+                <div class="flex-1 min-w-0">
+                    <h3 class="font-semibold text-slate-800 dark:text-slate-100">${t('models_section_vendors')}</h3>
+                    <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">${t('models_section_vendors_desc')}</p>
+                </div>
             </div>
-            <div class="flex-1 min-w-0">
-                <h3 class="font-semibold text-slate-800 dark:text-slate-100">${t('models_section_vendors')}</h3>
-                <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">${t('models_section_vendors_desc')}</p>
-            </div>
+            <button type="button" id="models-discover-btn" onclick="discoverLiveModelCapabilities(this)"
+                    class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-primary-200 dark:border-primary-500/30 text-primary-600 dark:text-primary-300 bg-primary-50/60 dark:bg-primary-900/20 hover:bg-primary-100 dark:hover:bg-primary-900/40 cursor-pointer transition-colors flex-shrink-0">
+                <i class="fas fa-radar text-[11px]"></i><span>Discover Live Capabilities</span>
+            </button>
         </div>`;
 
     let body;
@@ -155,6 +153,10 @@ function renderVendorsSection() {
                 </button>
             </div>`;
     } else {
+        // Existing vendors as chips, plus a trailing "add" tile so a new
+        // built-in or custom provider can still be added once at least one is
+        // already configured (otherwise the add entry only showed on the empty
+        // state). openVendorModal('') opens the picker → built-in or custom.
         const addTile = `
             <button onclick="openVendorModal('')"
                     class="flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg border border-dashed
@@ -172,30 +174,11 @@ function renderVendorsSection() {
     return wrap;
 }
 
-function scrollToGeminiCatalogPreview() {
-    const el = document.getElementById('gemini-preview-catalog');
-    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-}
-
 function renderVendorChip(p) {
-    if (p.id === 'gemini') {
-        const count = Array.isArray(p.effective) ? p.effective.length : (p.models || []).length;
-        const badgeClass = p.configured
-            ? 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400'
-            : 'bg-sky-50 dark:bg-sky-900/30 text-sky-600 dark:text-sky-400';
-        const badgeText = p.configured
-            ? (currentLang === 'zh' ? `${count} 模型 · 已就绪` : `${count} models · Live`)
-            : (currentLang === 'zh' ? `${count} 模型 · 预览目录` : `${count} models · Preview`);
-        return `
-            <button onclick="scrollToGeminiCatalogPreview()"
-                    class="group flex items-center gap-3 px-3 py-2.5 rounded-lg border border-slate-200 dark:border-white/10
-                           bg-slate-50 dark:bg-white/5 hover:border-primary-300 dark:hover:border-primary-500/50
-                           cursor-pointer transition-colors duration-150 text-left">
-                ${renderProviderLogo(p, 28)}
-                <span class="flex-1 min-w-0 text-sm font-medium text-slate-800 dark:text-slate-100 truncate">${escapeHtml(localizedLabel(p.label))}</span>
-                <span class="px-2 py-0.5 rounded-md text-[11px] font-medium ${badgeClass}">${escapeHtml(badgeText)}</span>
-            </button>`;
-    }
+    // The masked API key is intentionally not surfaced here; it is shown
+    // inside the edit modal so the chip stays uncluttered and scannable.
+    // Custom providers open their dedicated modal (name + base + key);
+    // their ids are server-generated hex, safe to inline.
     const onclick = isCustomProviderCard(p)
         ? `openCustomProviderModal('${escapeHtml(p.custom_id)}')`
         : `openVendorModal('${escapeHtml(p.id)}')`;
@@ -208,244 +191,6 @@ function renderVendorChip(p) {
             <span class="flex-1 min-w-0 text-sm font-medium text-slate-800 dark:text-slate-100 truncate">${escapeHtml(localizedLabel(p.label))}</span>
             <i class="fas fa-pen-to-square text-[11px] text-slate-400 dark:text-slate-500 group-hover:text-primary-500 transition-colors"></i>
         </button>`;
-}
-
-const GEMINI_PREVIEW_CATEGORIES = [
-    { id: 'all', label: 'All Models', test: () => true },
-    { id: 'chat', label: 'Chat & Reasoning', test: m => (m.capabilities || []).includes('text') },
-    { id: 'vision', label: 'Vision & Video', test: m => (m.capabilities || []).some(c => c === 'vision' || c === 'video') },
-    { id: 'image', label: 'Image Studio', test: m => (m.capabilities || []).includes('image') },
-    { id: 'audio', label: 'ASR & Live Audio', test: m => (m.capabilities || []).some(c => c === 'asr' || c === 'live' || c === 'audio') },
-    { id: 'tts', label: 'TTS Voice', test: m => (m.capabilities || []).includes('tts') },
-    { id: 'music', label: 'Music (Lyria)', test: m => (m.capabilities || []).includes('music') },
-    { id: 'embedding', label: 'Embedding & Decision', test: m => (m.capabilities || []).some(c => c === 'embedding' || c === 'decision') },
-    { id: 'agent', label: 'Agents & Genie 4', test: m => (m.capabilities || []).some(c => c === 'agent' || c === 'world') },
-];
-
-function _geminiCatalogDefs() {
-    const gemini = modelsState.providers.find(p => p.id === 'gemini');
-    return (gemini && Array.isArray(gemini.effective) ? gemini.effective : []).slice();
-}
-
-function _geminiCompactNumber(n) {
-    if (!n || typeof n !== 'number') return '';
-    if (n >= 1000000) return `${Math.round(n / 1000000)}M`;
-    if (n >= 1000) return `${Math.round(n / 1000)}K`;
-    return String(n);
-}
-
-function renderGeminiPreviewCatalogSection() {
-    const wrap = document.createElement('div');
-    wrap.id = 'gemini-preview-catalog';
-    wrap.className = 'bg-panel rounded-xl border border-slate-200 dark:border-white/10 p-6';
-
-    const defs = _geminiCatalogDefs();
-    const mcp = modelsState.mcpPowerSource;
-    const mcpText = mcp && mcp.attached
-        ? `${mcp.name || 'Android MCP'} (${mcp.tool_count || 0} tools · ${mcp.status || 'pending'})`
-        : 'MCP offline';
-    const mcpCls = mcp && mcp.status === 'ready'
-        ? 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400 border-emerald-200/70 dark:border-emerald-700/40'
-        : 'bg-amber-50 dark:bg-amber-900/20 text-amber-600 dark:text-amber-400 border-amber-200/70 dark:border-amber-700/40';
-
-    const inferCls = modelsState.geminiConfigured
-        ? 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400 border-emerald-200/70 dark:border-emerald-700/40'
-        : 'bg-sky-50 dark:bg-sky-900/20 text-sky-700 dark:text-sky-300 border-sky-200/70 dark:border-sky-700/40';
-    const inferText = modelsState.geminiConfigured
-        ? 'Server Key Connected · Live Inference Ready'
-        : 'Catalog Preview Active · Add GEMINI_API_KEY in AI Studio Secrets for Live Runs';
-
-    const catButtons = GEMINI_PREVIEW_CATEGORIES.map(cat => {
-        const count = defs.filter(cat.test).length;
-        const active = modelsState.previewCategory === cat.id;
-        return `
-            <button type="button" data-gemini-cat="${cat.id}"
-                    class="px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors border ${active
-                        ? 'bg-primary-50 dark:bg-primary-900/30 text-primary-600 dark:text-primary-300 border-primary-300 dark:border-primary-600/50'
-                        : 'bg-slate-50 dark:bg-white/5 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20'}">
-                ${escapeHtml(cat.label)} <span class="opacity-65 font-mono">${count}</span>
-            </button>`;
-    }).join('');
-
-    wrap.innerHTML = `
-        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3 mb-4">
-            <div class="flex items-start gap-3">
-                <div class="w-9 h-9 rounded-lg bg-primary-50 dark:bg-primary-900/30 flex items-center justify-center flex-shrink-0">
-                    <i class="fas fa-layer-group text-primary-500 text-sm"></i>
-                </div>
-                <div class="min-w-0">
-                    <h3 class="font-semibold text-slate-800 dark:text-slate-100">
-                        Gemini Models Preview <span class="ml-1 text-xs font-mono text-slate-400">(${defs.length})</span>
-                    </h3>
-                    <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        Inspect every Gemini model, capability, context window, and assign defaults across chat, vision, image, speech, and embeddings.
-                    </p>
-                </div>
-            </div>
-            <div class="flex flex-wrap items-center gap-2 flex-shrink-0">
-                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium ${mcpCls}">
-                    <i class="fas fa-plug text-[10px]"></i>${escapeHtml(mcpText)}
-                </span>
-            </div>
-        </div>
-        <div class="mb-4 px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-3 ${inferCls}">
-            <span class="flex items-center gap-2 min-w-0">
-                <i class="fas ${modelsState.geminiConfigured ? 'fa-circle-check' : 'fa-circle-info'} flex-shrink-0"></i>
-                <span class="truncate">${escapeHtml(inferText)}</span>
-            </span>
-            <span id="gemini-preview-status" class="text-xs font-medium opacity-0 transition-opacity duration-200 flex-shrink-0"></span>
-        </div>
-        <div class="flex flex-col sm:flex-row sm:items-center gap-3 mb-4">
-            <div class="relative flex-1">
-                <i class="fas fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-400"></i>
-                <input id="gemini-preview-search" type="text" value="${escapeHtml(modelsState.previewSearch || '')}"
-                       placeholder="Search 53 models by ID, capability, or role (e.g. neon, nano-banana, live, lyria, robotics)..."
-                       class="w-full pl-8 pr-3 py-2 rounded-lg border border-slate-200 dark:border-slate-600
-                              bg-slate-50 dark:bg-white/5 text-xs text-slate-800 dark:text-slate-100
-                              focus:outline-none focus:border-primary-500 transition-colors">
-            </div>
-        </div>
-        <div id="gemini-preview-cats" class="flex flex-wrap gap-1.5 mb-4">${catButtons}</div>
-        <div id="gemini-preview-grid" class="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[540px] overflow-y-auto pr-1"></div>
-    `;
-
-    wrap.querySelectorAll('[data-gemini-cat]').forEach(btn => {
-        btn.addEventListener('click', () => {
-            modelsState.previewCategory = btn.dataset.geminiCat || 'all';
-            wrap.querySelectorAll('[data-gemini-cat]').forEach(b => {
-                const on = b.dataset.geminiCat === modelsState.previewCategory;
-                b.className = `px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors border ${on
-                    ? 'bg-primary-50 dark:bg-primary-900/30 text-primary-600 dark:text-primary-300 border-primary-300 dark:border-primary-600/50'
-                    : 'bg-slate-50 dark:bg-white/5 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20'}`;
-            });
-            _paintGeminiPreviewGrid(wrap);
-        });
-    });
-
-    const searchInput = wrap.querySelector('#gemini-preview-search');
-    if (searchInput) {
-        searchInput.addEventListener('input', () => {
-            modelsState.previewSearch = searchInput.value || '';
-            _paintGeminiPreviewGrid(wrap);
-        });
-    }
-
-    _paintGeminiPreviewGrid(wrap);
-    return wrap;
-}
-
-function _paintGeminiPreviewGrid(scope) {
-    const grid = (scope || document).querySelector('#gemini-preview-grid');
-    if (!grid) return;
-
-    const defs = _geminiCatalogDefs();
-    const cat = GEMINI_PREVIEW_CATEGORIES.find(c => c.id === modelsState.previewCategory) || GEMINI_PREVIEW_CATEGORIES[0];
-    const query = (modelsState.previewSearch || '').trim().toLowerCase();
-
-    const filtered = defs.filter(m => {
-        if (!cat.test(m)) return false;
-        if (!query) return true;
-        const hay = `${m.name} ${m.alias || ''} ${(m.capabilities || []).join(' ')}`.toLowerCase();
-        return hay.includes(query);
-    });
-
-    if (!filtered.length) {
-        grid.innerHTML = `<div class="col-span-full py-8 text-center text-xs text-slate-400">No Gemini models matched "${escapeHtml(modelsState.previewSearch)}".</div>`;
-        return;
-    }
-
-    const capsState = modelsState.capabilities || {};
-    const assignableCaps = [
-        { capTag: 'text', target: 'chat', label: 'Chat' },
-        { capTag: 'vision', target: 'vision', label: 'Vision' },
-        { capTag: 'image', target: 'image', label: 'Image' },
-        { capTag: 'asr', target: 'asr', label: 'ASR' },
-        { capTag: 'tts', target: 'tts', label: 'TTS' },
-        { capTag: 'embedding', target: 'embedding', label: 'Embed' },
-    ];
-    const geminiMeta = modelsState.providers.find(p => p.id === 'gemini') || {};
-    const reasoningMap = geminiMeta.reasoning_by_model || {};
-
-    grid.innerHTML = filtered.map(m => {
-        const mcaps = m.capabilities || [];
-        const ctxStr = _geminiCompactNumber(m.context_window);
-        const outStr = _geminiCompactNumber(m.max_output_tokens);
-        const reasoning = reasoningMap[m.name];
-        const effortCount = reasoning && Array.isArray(reasoning.options) ? reasoning.options.length : 0;
-
-        const capBadges = mcaps.map(c =>
-            `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-200/70 dark:bg-white/10 text-slate-600 dark:text-slate-300">${escapeHtml(c)}</span>`
-        ).join('');
-
-        const tierBadge = m.paid
-            ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300">Paid Tier</span>`
-            : `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-100 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300">Standard</span>`;
-
-        const actionBtns = assignableCaps
-            .filter(a => mcaps.includes(a.capTag))
-            .map(a => {
-                const activeModel = (capsState[a.target] && (capsState[a.target].current_model || capsState[a.target].model)) || '';
-                const isActive = activeModel === m.name;
-                return `<button type="button"
-                                onclick="assignGeminiPreviewModel('${escapeHtml(a.target)}', '${escapeHtml(m.name)}')"
-                                class="px-2 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${isActive
-                                    ? 'bg-primary-500 text-white'
-                                    : 'bg-white dark:bg-white/10 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-200 hover:border-primary-400 hover:text-primary-600 dark:hover:text-primary-300'}">
-                            ${isActive ? `<i class="fas fa-check text-[9px] mr-1"></i>${a.label}` : `Use ${a.label}`}
-                        </button>`;
-            }).join('');
-
-        const specParts = [];
-        if (ctxStr) specParts.push(`${ctxStr} ctx`);
-        if (outStr) specParts.push(`${outStr} out`);
-        if (effortCount) specParts.push(`${effortCount} thinking levels`);
-
-        return `
-            <div class="rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] p-3.5 flex flex-col justify-between gap-2.5">
-                <div>
-                    <div class="flex items-start justify-between gap-2">
-                        <span class="font-mono text-xs font-semibold text-slate-800 dark:text-slate-100 break-all">${escapeHtml(m.name)}</span>
-                        <div class="flex items-center gap-1 flex-shrink-0">${tierBadge}</div>
-                    </div>
-                    ${m.alias ? `<p class="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-snug">${escapeHtml(m.alias)}</p>` : ''}
-                </div>
-                <div class="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-slate-200/70 dark:border-white/5">
-                    <div class="flex items-center flex-wrap gap-1">
-                        ${capBadges}
-                        ${specParts.length ? `<span class="text-[10px] font-mono text-slate-400 dark:text-slate-500 ml-1">${escapeHtml(specParts.join(' · '))}</span>` : ''}
-                    </div>
-                    ${actionBtns ? `<div class="flex items-center flex-wrap gap-1">${actionBtns}</div>` : ''}
-                </div>
-            </div>`;
-    }).join('');
-}
-
-function assignGeminiPreviewModel(capId, modelName) {
-    const status = document.getElementById('gemini-preview-status');
-    fetch('/api/models', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            action: 'set_capability',
-            capability: capId,
-            provider_id: 'gemini',
-            model: modelName,
-        }),
-    }).then(r => r.json()).then(data => {
-        if (data.status === 'success') {
-            modelsState.providers = data.providers || modelsState.providers;
-            modelsState.capabilities = data.capabilities || modelsState.capabilities;
-            if (capId === 'chat') {
-                if (typeof appConfig === 'object' && appConfig) appConfig.model = modelName;
-                if (typeof refreshSessionSettings === 'function') refreshSessionSettings();
-            }
-            if (status) {
-                status.textContent = `${capId}: ${modelName}`;
-                status.className = 'text-xs font-medium text-emerald-600 dark:text-emerald-400 opacity-100 transition-opacity duration-200 flex-shrink-0';
-            }
-            loadModelsView({ preserveScroll: true });
-        }
-    }).catch(() => {});
 }
 
 // Render a uniformly-styled logo for a provider. Tries an SVG asset first; if
@@ -1580,8 +1325,9 @@ function renderCapabilityBody(def, cap, body) {
     // applies to *direct* children: without it the provider/model rows would
     // collapse against each other (and against the label above them).
     const effortHtml = def.id === 'chat' ? `<div id="cap-chat-effort-wrap" class="hidden"><label class="block text-sm mb-1.5">${t('config_reasoning_effort')}</label><div id="cap-chat-effort" class="cfg-dropdown" tabindex="0"><div class="cfg-dropdown-selected"><span class="cfg-dropdown-text">--</span><i class="fas fa-chevron-down cfg-dropdown-arrow"></i></div><div class="cfg-dropdown-menu"></div></div></div>` : '';
+    const discoveryHtml = def.id === 'chat' ? renderChatModelDiscoveryPanel() : '';
     const pickersHtml = `<div id="cap-${def.id}-pickers" class="space-y-4">${providerHtml + modelHtml + effortHtml + dimHtml}</div>`;
-    body.innerHTML = toggleHtml + pickersHtml + footer;
+    body.innerHTML = toggleHtml + pickersHtml + discoveryHtml + footer;
 
     // TTS: mount reply-mode above provider; defer off-mode toggle to the end.
     if (def.id === 'tts') {
@@ -1830,7 +1576,7 @@ function buildCapabilityProviderOptions(def, cap) {
     const opts = providerIds.map(pid => {
         const meta = knownProviderMap[pid];
         const tracked = !!meta;
-        const configured = !tracked || !!meta.configured || !!meta.preview_ready;
+        const configured = !tracked || !!meta.configured;
         return {
             value: pid,
             label: (meta && localizedLabel(meta.label)) || pid,
@@ -3474,10 +3220,105 @@ function syncChatEffort(scope) {
     if (model === '__custom__') model = root.querySelector('#cap-chat-model-custom')?.value.trim() || '';
     const meta = chatEffortConfig.providers?.[provider]?.reasoning_by_model?.[model];
     const options = meta?.supported ? meta.options || [] : [];
-    if (!options.length) { wrap.classList.add('hidden'); return; }
+    if (!options.length || (!meta.thinking_only && !chatEffortConfig.enable_thinking)) { wrap.classList.add('hidden'); return; }
     wrap.classList.remove('hidden');
     const saved = chatEffortConfig.reasoning_effort_by_model?.[`${provider}:${model.toLowerCase()}`]
         || (meta.inherit_global === false ? '' : chatEffortConfig.reasoning_effort);
     chatEffortDraft = options.some(o => o.value === saved) ? saved : meta.default || options[0].value;
     initDropdown(dd, options, chatEffortDraft, value => { chatEffortDraft = value; });
 }
+
+function renderChatModelDiscoveryPanel() {
+    const disc = modelsState.discovered;
+    const models = Array.isArray(disc)
+        ? disc
+        : (disc && Array.isArray(disc.capabilities) ? disc.capabilities : []);
+    if (!models.length) {
+        return `<div id="cap-chat-discovery" class="mt-3 rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] p-3 text-xs text-slate-500 dark:text-slate-400">
+            Click <b>Discover Live Capabilities</b> above to probe real Gemini streaming, tool-calling, and tier availability.
+        </div>`;
+    }
+    const apiListedCount = !Array.isArray(disc) && typeof disc?.api_listed_count === 'number'
+        ? disc.api_listed_count
+        : models.filter(m => m.available_via_api_list).length;
+    const rows = models.map(m => {
+        const status = m.probe_status || 'unknown';
+        const statusCls = status === 'available'
+            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+            : (status === 'paid_required' || status === 'rate_limited'
+                ? 'bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+                : (status === 'error' || status === 'unavailable'
+                    ? 'bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300'
+                    : 'bg-slate-100 text-slate-600 dark:bg-white/10 dark:text-slate-300'));
+        const caps = [
+            m.streaming_mode === 'streaming' ? 'Stream' : 'Non-Stream',
+            m.native_tool_calling ? 'Tools' : (m.structured_fallback ? 'Adapter Tools' : null),
+            Array.isArray(m.thinking_levels) && m.thinking_levels.length ? 'Reasoning' : null,
+            m.paid_tier_required ? 'Paid Tier' : null,
+            m.available_via_api_list ? 'API Listed' : null,
+        ].filter(Boolean).map(tag => `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/10 text-[10px]">${escapeHtml(tag)}</span>`).join(' ');
+        return `
+            <div class="flex flex-wrap items-center justify-between gap-2 py-1.5 border-b border-slate-100 dark:border-white/5 last:border-0 text-xs">
+                <div class="min-w-0">
+                    <div class="font-mono text-[11px] font-medium text-slate-700 dark:text-slate-200">${escapeHtml(m.model_id || '')}</div>
+                    ${m.probe_error ? `<div class="text-[11px] text-red-500 break-words">${escapeHtml(m.probe_error)}</div>` : ''}
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                    ${caps}
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold ${statusCls}">${escapeHtml(
+                        m.tier_status === 'available_free' ? 'Ready (Free)' :
+                        m.tier_status === 'daily_quota_used' ? 'Daily Quota Used' :
+                        m.tier_status === 'rate_limited_rpm_tpm' ? (`Rate Limit${m.retry_after_seconds ? ` ${m.retry_after_seconds}s` : ''}`) :
+                        m.tier_status === 'paid_required' ? 'Paid Key Req.' :
+                        status
+                    )}</span>
+                    ${typeof m.probe_latency_ms === 'number' ? `<span class="text-[10px] font-mono text-slate-400">${m.probe_latency_ms}ms</span>` : ''}
+                </div>
+            </div>`;
+    }).join('');
+    return `
+        <div id="cap-chat-discovery" class="mt-3 rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] p-3">
+            <div class="flex items-center justify-between mb-2">
+                <span class="text-xs font-semibold text-slate-700 dark:text-slate-200">Live Gemini Capability Matrix (${apiListedCount} API-listed · ${models.length} catalog)</span>
+                <span class="text-[11px] text-slate-400">${(!Array.isArray(disc) && disc?.configured === false) ? 'API key missing' : 'Live metadata'}</span>
+            </div>
+            <div class="mb-2 text-[11px] text-amber-800 dark:text-amber-200 bg-amber-50/80 dark:bg-amber-900/20 border border-amber-200/70 dark:border-amber-700/40 rounded px-2.5 py-1.5">
+                Free Tier API keys enforce server-side RPM/TPM and daily RPD limits. Attach a billing-enabled Gemini API key for higher quotas or paid-only models.
+            </div>
+            <div class="max-h-56 overflow-y-auto">${rows}</div>
+        </div>`;
+}
+
+function discoverLiveModelCapabilities(btn) {
+    if (btn) btn.disabled = true;
+    const prevHtml = btn ? btn.innerHTML : '';
+    if (btn) btn.innerHTML = '<i class="fas fa-spinner fa-spin text-[11px]"></i><span>Discovering...</span>';
+    fetch('/api/models/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ probe: true }),
+    })
+        .then(r => r.json())
+        .then(data => {
+            if (data && data.status === 'success') {
+                modelsState.discovered = data;
+                const host = document.getElementById('cap-chat-discovery');
+                if (host) {
+                    const tmp = document.createElement('div');
+                    tmp.innerHTML = renderChatModelDiscoveryPanel();
+                    if (tmp.firstElementChild) host.replaceWith(tmp.firstElementChild);
+                } else {
+                    renderModelsView();
+                }
+                _wsToast(`Discovered ${data.api_listed_count || 0} API-listed models.`);
+            }
+        })
+        .catch(() => _wsToast('Capability discovery failed.'))
+        .finally(() => {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = prevHtml;
+            }
+        });
+}
+

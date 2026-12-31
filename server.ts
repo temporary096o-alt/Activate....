@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import fs from 'fs';
+import http from 'node:http';
 import path from 'path';
 import express, { type Request, type Response } from 'express';
 import QRCode from 'qrcode';
@@ -33,9 +34,14 @@ import {
 import {
   DEFAULT_CHAT_FALLBACK_CHAIN,
   DEFAULT_GEMINI_MODEL,
+  dedupeGeminiTools,
+  discoverGeminiCapabilities,
+  filterCleanGeminiHistory,
   formatGeminiError,
   GEMINI_ALL_MODEL_DEFS,
   GEMINI_CHAT_MODELS,
+  getCachedGeminiCapabilities,
+  getDefaultFastThinkingLevel,
   isGeminiConfigured,
   normalizeGeminiModel,
   optimizePromptText,
@@ -45,12 +51,17 @@ import {
 } from './server/gemini.ts';
 import {
   buildMachineSpeedMcpDoctrine,
+  buildMcpOfflineGateMessage,
   callMcpTool,
   ensureMcpServerReady,
   executeFastTypeAndSend,
   getFastAndroidMacroTools,
+  getPermanentlyAttachedMcpServers,
   isAllowedMcpUrl,
+  mergeMcpServerList,
   probeMcpServer,
+  reconnectMcpServers,
+  resolveIncomingMcpAuth,
   sanitizeServerForClient,
   selectRelevantMcpTools,
   toGeminiFunctionTools,
@@ -60,14 +71,44 @@ import {
   ContinuousTaskManager,
   getAutonomousMetaTools,
   normalizeContinuousParams,
+  popNextChatPush,
 } from './server/continuous.ts';
+import {
+  bindSessionToModelAgent,
+  detectSensitiveAndroidAction,
+  findMcpToolSchema,
+  getExecutionFeed,
+  LoopGuard,
+  recordExecutionStep,
+  recordModelInvocation,
+  serializeModelAgents,
+  validateMcpToolArguments,
+} from './server/orchestrator.ts';
+import { runMcpDiagnostics, runMultiModelMcpDiagnostics } from './server/diagnostics.ts';
 import { loadPersistedState, schedulePersist } from './server/persistence.ts';
 import { renderConsoleHtml, resolveSafePath } from './server/template.ts';
+import {
+  DEFAULT_CAPSULE_SETTINGS,
+  EXECUTION_SPEED_PROFILES,
+  getExecutionSpeedProfile,
+  normalizeExecutionSpeed,
+  sanitizeCapsuleSettings,
+} from './server/speed.ts';
+import { CallingManager, parseCallingCommand } from './server/telephony/manager.ts';
+import { TelephonyLiveBridgeHub } from './server/telephony/live-bridge.ts';
+import {
+  buildAnswerWebhookXml,
+  getTelephonyAdapter,
+  normalizePhoneE164,
+  verifyWebhookSignature,
+} from './server/telephony/providers.ts';
+import type { CallRecord, CallWorkflow, TelephonyProviderId } from './server/telephony/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const WEB_ROOT = path.resolve(process.cwd(), 'cowagent-web');
 const STATIC_ROOT = path.join(WEB_ROOT, 'static');
+const PUBLIC_ROOT = path.resolve(process.cwd(), 'public');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -76,6 +117,21 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 const state = createInitialStore();
 loadPersistedState(state);
+
+let liveBridgeHub: TelephonyLiveBridgeHub;
+const callingManager = new CallingManager({
+  onEvent: (event, payload) => {
+    liveBridgeHub?.broadcastControl(event, payload);
+  },
+});
+liveBridgeHub = new TelephonyLiveBridgeHub(callingManager);
+callingManager.pruneExpiredTranscripts();
+
+function getRequestOrigin(req: Request): string {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+  return host ? `${proto}://${host}` : '';
+}
 
 function authenticateToken(rawToken: string): { kind: 'session' | 'device'; device?: DeviceRecord; sessionId?: string } | null {
   const token = String(rawToken || '').trim();
@@ -604,31 +660,54 @@ app.post('/config', (req, res) => {
 });
 
 app.get('/api/models', (_req, res) => {
-  const primaryMcp = state.mcpServers.find((s) => s.isEnvManaged || s.permanentlyAttached) || state.mcpServers[0];
   res.json({
     status: 'success',
-    gemini_configured: isGeminiConfigured(),
-    mcp_power_source: {
-      attached: Boolean(primaryMcp && !primaryMcp.disabled),
-      name: primaryMcp?.name || '',
-      status: primaryMcp?.status || 'offline',
-      tool_count: primaryMcp?.tools.length || 0,
-    },
     providers: buildProviderOverview(),
     capabilities: buildCurrentCapabilities(),
+    discovered_capabilities: getCachedGeminiCapabilities(),
   });
 });
 
-app.post('/api/models', (req, res) => {
+app.get('/api/models/capabilities', async (req, res) => {
+  const probe = req.query.probe === 'true' || req.query.probe === '1';
+  const discovery = await discoverGeminiCapabilities({ force: probe, probe });
+  res.json({
+    status: 'success',
+    ...discovery,
+  });
+});
+
+app.post('/api/models/discover', async (req, res) => {
+  const body = req.body || {};
+  const probe = body.probe !== false;
+  const models = Array.isArray(body.models) ? body.models.map(String) : undefined;
+  const discovery = await discoverGeminiCapabilities({ force: true, probe, models });
+  pushLog(
+    'INFO',
+    `Discovered Gemini capabilities (${discovery.api_listed_count} API-listed models, probe=${probe})`,
+  );
+  res.json({
+    status: 'success',
+    ...discovery,
+  });
+});
+
+app.post('/api/models', async (req, res) => {
   const body = req.body || {};
   const action = String(body.action || '').trim();
   const cap = String(body.capability || '').trim();
   const nextModel = body.model ? normalizeGeminiModel(String(body.model)) : '';
 
   if (action === 'discover_models') {
+    const discovery = await discoverGeminiCapabilities({
+      force: true,
+      probe: Boolean(body.probe),
+      models: Array.isArray(body.models) ? body.models.map(String) : undefined,
+    });
     return res.json({
       status: 'success',
       models: GEMINI_ALL_MODEL_DEFS,
+      ...discovery,
     });
   }
 
@@ -657,6 +736,7 @@ app.post('/api/models', (req, res) => {
       }));
     state.config.chat_fallback = {
       enabled,
+      explicit_user_opt_in: true,
       chain: chain.length > 0 ? chain : [...DEFAULT_CHAT_FALLBACK_CHAIN],
     };
     schedulePersist(state);
@@ -1006,6 +1086,7 @@ app.get('/api/history', (req, res) => {
       content: m.content,
       timestamp: m.timestamp,
       created_at: m.timestamp,
+      model: m.model,
       speaker_agent_id: m.speaker_agent_id,
       speaker_agent_name: m.speaker_agent_name,
       usage: m.usage,
@@ -1098,40 +1179,76 @@ app.post('/message', (req, res) => {
   };
   activeStreams.set(requestId, streamState);
 
-  pushLog('INFO', `Incoming chat turn (${agent.name}, session=${sessionId}): ${prompt.slice(0, 80)}`);
+  const wantSync = body.stream === false;
+  let syncSettled = false;
+  const finishSync = (statusCode: number, payload: Record<string, any>) => {
+    if (!wantSync || syncSettled || res.headersSent) return;
+    syncSettled = true;
+    res.status(statusCode).json(payload);
+  };
 
-  res.json({
-    status: 'success',
-    request_id: requestId,
-    stream: true,
-    speaker_agent_id: agent.id,
-    speaker_agent_name: agent.name,
-  });
+  pushLog('INFO', `Incoming chat turn (${agent.name}, session=${sessionId}, sync=${wantSync}): ${prompt.slice(0, 80)}`);
+
+  if (!wantSync) {
+    res.json({
+      status: 'success',
+      request_id: requestId,
+      stream: true,
+      speaker_agent_id: agent.id,
+      speaker_agent_name: agent.name,
+    });
+  }
 
   // Start async streaming generation immediately
   (async () => {
     const activeModel = normalizeGeminiModel(body.model || sess.settings.model || state.config.model || DEFAULT_GEMINI_MODEL);
-    if (!isGeminiConfigured()) {
-      const errMsg = formatGeminiError(new Error('GEMINI_API_KEY is not configured in the server environment.'), activeModel);
-      const errContent = `**Error:** ${errMsg}`;
+    bindSessionToModelAgent(sessionId, activeModel);
+    emitStreamEvent(streamState, {
+      type: 'stream_start',
+      model: activeModel,
+      agent_id: agent.id,
+      agent_name: agent.name,
+    });
+
+    // Always ensure permanently attached and enabled MCP servers are live and loaded with real tool schemas
+    for (const srv of state.mcpServers) {
+      if (!srv.disabled || srv.isEnvManaged || srv.permanentlyAttached) {
+        await ensureMcpServerReady(srv, { cooldownMs: 3_000 }).catch(() => false);
+      }
+    }
+
+    const permanentMcpServers = getPermanentlyAttachedMcpServers(state.mcpServers);
+    const readyMcpServers = state.mcpServers.filter((s) => !s.disabled && s.status === 'ready' && s.tools.length > 0);
+    if (permanentMcpServers.length > 0 && readyMcpServers.length === 0) {
+      const offlineMsg = buildMcpOfflineGateMessage(permanentMcpServers);
+      pushLog('WARN', `Blocked chat turn ${requestId} (${activeModel}): permanent MCP power source offline`);
+      recordExecutionStep({
+        source: 'chat',
+        session_id: sessionId,
+        model: activeModel,
+        phase: 'ERROR',
+        ok: false,
+        note: 'Permanent Android MCP server offline; execution halted safely.',
+      });
       const botTime = Math.floor(Date.now() / 1000);
       sess.messages.push({
         seq: botSeq,
         role: 'assistant',
-        content: errContent,
+        content: offlineMsg,
         timestamp: botTime,
+        model: activeModel,
         speaker_agent_id: agent.id,
         speaker_agent_name: agent.name,
       });
       sess.message_count = sess.messages.length;
       sess.updated_at = botTime;
-      sess.preview = errContent.slice(0, 120);
+      sess.preview = offlineMsg.slice(0, 120);
       schedulePersist(state);
-      pushLog('WARN', `Chat turn ${requestId} (${activeModel}) blocked: GEMINI_API_KEY missing`);
-      emitStreamEvent(streamState, { type: 'delta', content: errContent });
+      emitStreamEvent(streamState, { type: 'delta', content: offlineMsg });
       emitStreamEvent(streamState, {
         type: 'done',
-        content: errContent,
+        content: offlineMsg,
+        model: activeModel,
         user_seq: userSeq,
         bot_seq: botSeq,
         timestamp: botTime,
@@ -1146,18 +1263,20 @@ app.post('/message', (req, res) => {
         }
       }
       streamState.subscribers.clear();
+      finishSync(503, {
+        status: 'error',
+        request_id: requestId,
+        session_id: sessionId,
+        model: activeModel,
+        reply: offlineMsg,
+        content: offlineMsg,
+        message: offlineMsg,
+        error: 'Permanent Android MCP server offline',
+      });
       setTimeout(() => activeStreams.delete(requestId), 120_000);
       return;
     }
 
-    // Always ensure the permanent Android MCP server is live and loaded with real tool schemas
-    for (const srv of state.mcpServers) {
-      if (!srv.disabled && (srv.isEnvManaged || srv.permanentlyAttached)) {
-        await ensureMcpServerReady(srv).catch(() => false);
-      }
-    }
-
-    const readyMcpServers = state.mcpServers.filter((s) => !s.disabled && s.status === 'ready' && s.tools.length > 0);
     const toolToServer = new Map<string, McpServerConfig>();
     const allMcpTools = readyMcpServers.flatMap((srv) => {
       for (const tool of srv.tools) {
@@ -1165,17 +1284,17 @@ app.post('/message', (req, res) => {
       }
       return srv.tools;
     });
-    const selectedTools = allMcpTools.length > 0 ? selectRelevantMcpTools(allMcpTools, prompt, 36) : [];
+    const selectedTools = allMcpTools.length > 0 ? selectRelevantMcpTools(allMcpTools, prompt, 45) : [];
     const primaryAndroidServer =
       readyMcpServers.find((s) => s.tools.some((t) => t.name.startsWith('android_'))) ||
       readyMcpServers[0] ||
       null;
     const fastMacroTools = primaryAndroidServer ? getFastAndroidMacroTools() : [];
-    const geminiTools = [
+    const geminiTools = dedupeGeminiTools([
       ...fastMacroTools,
       ...toGeminiFunctionTools(selectedTools),
       ...getAutonomousMetaTools(),
-    ];
+    ]);
 
     const fallbackCfg = state.config.chat_fallback || {};
     const thinkingEnabled =
@@ -1186,12 +1305,15 @@ app.post('/message', (req, res) => {
       sess.settings.reasoning_effort ||
       state.config.reasoning_effort ||
       'medium';
-    const thinkingLevel = thinkingEnabled ? String(resolvedEffort) : undefined;
+    const thinkingLevel = thinkingEnabled
+      ? String(resolvedEffort)
+      : getDefaultFastThinkingLevel(activeModel);
 
     const systemParts = [
       `You are ${agent.name} inside the CowAgent Web Console (imported from temporary096o-alt/CowAgent).`,
       agent.core_files['SOUL.md'] || '',
-      `Active model: ${activeModel}.`,
+      `Active model ID: ${activeModel}. Always execute as your own genuine model intelligence.`,
+      getExecutionSpeedProfile(state.config.execution_speed).doctrinePrompt,
       `Loaded skills: ${Array.from(state.skills.keys()).join(', ')}.`,
       readyMcpServers.length > 0
         ? buildMachineSpeedMcpDoctrine(readyMcpServers)
@@ -1206,24 +1328,41 @@ app.post('/message', (req, res) => {
     ].filter(Boolean);
 
     let startedContinuousInTurn = false;
+    const loopGuard = new LoopGuard(3);
+    const turnStartedAt = Date.now();
     try {
       const result = await runGeminiWithFallback({
         model: activeModel,
         thinkingLevel,
         prompt,
         systemInstruction: systemParts.join('\n\n'),
-        history: sess.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content })),
+        history: filterCleanGeminiHistory(sess.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content }))),
         tools: geminiTools,
         maxToolRounds: 18,
-        fallbackEnabled: fallbackCfg.enabled !== false,
+        fallbackEnabled: fallbackCfg.enabled === true,
         fallbackChain: fallbackCfg.chain,
         onModelFallback: (nextModel, reason) => {
-          pushLog('WARN', `Primary model ${activeModel} rate-limited; falling back to ${nextModel}`);
+          pushLog('WARN', `Primary model ${activeModel} failed (${reason}); opted-in fallback switched to ${nextModel}`);
           emitStreamEvent(streamState, {
             type: 'model_fallback',
             model: nextModel,
             reason,
           });
+        },
+        validateToolArgs: (toolName, args) => {
+          if (
+            [
+              'start_continuous_task',
+              'stop_continuous_task',
+              'get_continuous_task_status',
+              'wait_seconds',
+              'android_fast_type_and_send',
+            ].includes(toolName)
+          ) {
+            return { valid: true, coercedArgs: args, errors: [] };
+          }
+          const schemaDef = findMcpToolSchema(readyMcpServers, toolName);
+          return validateMcpToolArguments(schemaDef?.inputSchema, args);
         },
         executeTool: async (toolName, args) => {
           if (toolName === 'start_continuous_task') {
@@ -1262,19 +1401,66 @@ app.post('/message', (req, res) => {
             await new Promise((r) => setTimeout(r, secs * 1000));
             return JSON.stringify({ waited_seconds: secs });
           }
+
+          const sensitive = detectSensitiveAndroidAction(toolName, args);
+          if (sensitive.sensitive) {
+            const allowed = await requestInteractiveToolApproval(
+              streamState,
+              toolName,
+              sensitive.reason,
+              args,
+            );
+            if (!allowed) {
+              recordExecutionStep({
+                source: 'chat',
+                session_id: sessionId,
+                model: activeModel,
+                phase: 'APPROVAL',
+                tool: toolName,
+                args_preview: JSON.stringify(args).slice(0, 180),
+                ok: false,
+                note: 'Denied by user approval gate',
+              });
+              return JSON.stringify({
+                denied: true,
+                error: `Action "${toolName}" was declined by the user (${sensitive.reason}).`,
+              });
+            }
+          }
+
+          const tStart = Date.now();
+          let out = '';
           if (toolName === 'android_fast_type_and_send') {
             if (!primaryAndroidServer) {
               throw new Error('Permanent Android MCP server is offline.');
             }
             pushLog('INFO', `Calling fast MCP macro android_fast_type_and_send on ${primaryAndroidServer.name}`);
-            return executeFastTypeAndSend(primaryAndroidServer, args);
+            out = await executeFastTypeAndSend(primaryAndroidServer, args);
+          } else {
+            const targetServer = toolToServer.get(toolName);
+            if (!targetServer) {
+              throw new Error(`No connected MCP server provides tool "${toolName}".`);
+            }
+            pushLog('INFO', `Calling MCP tool ${toolName} on ${targetServer.name}`);
+            out = await callMcpTool(targetServer, toolName, args);
           }
-          const targetServer = toolToServer.get(toolName);
-          if (!targetServer) {
-            throw new Error(`No connected MCP server provides tool "${toolName}".`);
+
+          recordExecutionStep({
+            source: 'chat',
+            session_id: sessionId,
+            model: activeModel,
+            phase: 'ACT',
+            tool: toolName,
+            args_preview: JSON.stringify(args).slice(0, 180),
+            result_preview: out.slice(0, 200),
+            ok: true,
+            latency_ms: Math.max(1, Date.now() - tStart),
+          });
+          const loopCheck = loopGuard.checkAndRecord(toolName, args, out);
+          if (loopCheck.tripped) {
+            return JSON.stringify({ loop_guard_warning: loopCheck.message, raw_output: out.slice(0, 800) });
           }
-          pushLog('INFO', `Calling MCP tool ${toolName} on ${targetServer.name}`);
-          return callMcpTool(targetServer, toolName, args);
+          return out;
         },
         onToolStart: (toolName, args) => {
           emitStreamEvent(streamState, {
@@ -1296,6 +1482,14 @@ app.post('/message', (req, res) => {
         onDelta: (delta) => {
           emitStreamEvent(streamState, { type: 'delta', content: delta });
         },
+      });
+
+      recordModelInvocation({
+        modelId: result.model,
+        sessionId,
+        ok: true,
+        latencyMs: Date.now() - turnStartedAt,
+        mcpCalls: result.toolsExecuted.length,
       });
 
       // Deterministic safeguard: if user explicitly asked for a continuous/timed loop
@@ -1366,6 +1560,7 @@ app.post('/message', (req, res) => {
         role: 'assistant',
         content: finalReplyText,
         timestamp: botTime,
+        model: result.model,
         speaker_agent_id: agent.id,
         speaker_agent_name: agent.name,
         usage: result.usage,
@@ -1378,6 +1573,7 @@ app.post('/message', (req, res) => {
       emitStreamEvent(streamState, {
         type: 'done',
         content: finalReplyText,
+        model: result.model,
         user_seq: userSeq,
         bot_seq: botSeq,
         timestamp: botTime,
@@ -1385,34 +1581,56 @@ app.post('/message', (req, res) => {
       });
       emitStreamEvent(streamState, { type: 'stream_end' });
       streamState.done = true;
+      finishSync(200, {
+        status: 'success',
+        request_id: requestId,
+        session_id: sessionId,
+        model: result.model,
+        reply: finalReplyText,
+        content: finalReplyText,
+        tools_executed: result.toolsExecuted,
+        usage: result.usage,
+      });
       pushLog('INFO', `Completed chat turn ${requestId} using ${result.model} (${result.usage.total_tokens} tokens)`);
     } catch (err: any) {
       const errMsg = formatGeminiError(err, activeModel);
-      const errContent = `**Error:** ${errMsg}`;
-      const botTime = Math.floor(Date.now() / 1000);
-      sess.messages.push({
-        seq: botSeq,
-        role: 'assistant',
-        content: errContent,
-        timestamp: botTime,
-        speaker_agent_id: agent.id,
-        speaker_agent_name: agent.name,
+      recordModelInvocation({
+        modelId: activeModel,
+        sessionId,
+        ok: false,
+        latencyMs: Date.now() - turnStartedAt,
+        error: errMsg,
       });
-      sess.message_count = sess.messages.length;
-      sess.updated_at = botTime;
-      sess.preview = errContent.slice(0, 120);
-      schedulePersist(state);
+      recordExecutionStep({
+        source: 'chat',
+        session_id: sessionId,
+        model: activeModel,
+        phase: 'ERROR',
+        ok: false,
+        note: errMsg.slice(0, 200),
+      });
       pushLog('ERROR', `Chat turn ${requestId} (${activeModel}) failed: ${errMsg}`);
-      emitStreamEvent(streamState, { type: 'delta', content: errContent });
+      emitStreamEvent(streamState, { type: 'delta', content: `**Error (${activeModel}):** ${errMsg}` });
       emitStreamEvent(streamState, {
         type: 'done',
-        content: errContent,
+        content: `**Error (${activeModel}):** ${errMsg}`,
+        model: activeModel,
         user_seq: userSeq,
         bot_seq: botSeq,
-        timestamp: botTime,
+        timestamp: Math.floor(Date.now() / 1000),
       });
       emitStreamEvent(streamState, { type: 'stream_end' });
       streamState.done = true;
+      finishSync(502, {
+        status: 'error',
+        request_id: requestId,
+        session_id: sessionId,
+        model: activeModel,
+        reply: errMsg,
+        content: errMsg,
+        message: errMsg,
+        error: errMsg,
+      });
     } finally {
       for (const sub of streamState.subscribers) {
         try {
@@ -1426,6 +1644,39 @@ app.post('/message', (req, res) => {
     }
   })();
 });
+
+const pendingToolConfirmations = new Map<string, (allow: boolean) => void>();
+
+function requestInteractiveToolApproval(
+  streamState: ActiveStream,
+  toolName: string,
+  reason: string,
+  args: Record<string, any>,
+): Promise<boolean> {
+  const id = `confirm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  return new Promise((resolve) => {
+    const settle = (allow: boolean) => {
+      pendingToolConfirmations.delete(id);
+      clearTimeout(timer);
+      streamState.abortController.signal.removeEventListener('abort', onAbort);
+      emitStreamEvent(streamState, { type: 'tool_confirm_done', id, confirm_id: id, tool: toolName, allow, allowed: allow });
+      resolve(allow);
+    };
+    const onAbort = () => settle(false);
+    const timer = setTimeout(() => settle(false), 90_000);
+    pendingToolConfirmations.set(id, settle);
+    streamState.abortController.signal.addEventListener('abort', onAbort, { once: true });
+    emitStreamEvent(streamState, {
+      type: 'tool_confirm',
+      id,
+      confirm_id: id,
+      tool: toolName,
+      summary: reason || JSON.stringify(args),
+      command: JSON.stringify(args),
+      reason,
+    });
+  });
+}
 
 app.get('/stream', (req, res) => {
   const requestId = String(req.query.request_id || '');
@@ -1481,15 +1732,23 @@ app.post('/cancel', (req, res) => {
 
 app.post('/poll', (req, res) => {
   const sid = String(req.body?.session_id || '');
-  const queued = sid ? pendingChatPushes.get(sid) || [] : [];
-  if (sid && queued.length > 0) {
-    pendingChatPushes.set(sid, []);
+  const queue = sid ? pendingChatPushes.get(sid) : undefined;
+  const payload = popNextChatPush(queue);
+  if (sid && (!queue || queue.length === 0)) {
+    pendingChatPushes.delete(sid);
   }
-  res.json({ status: 'success', messages: queued });
+  res.json(payload);
 });
 
-app.post('/api/tool_confirm', (_req, res) => {
-  res.json({ status: 'success' });
+app.post('/api/tool_confirm', (req, res) => {
+  const id = String(req.body?.confirm_id || req.body?.id || '').trim();
+  const allow = Boolean(req.body?.allow ?? req.body?.allowed ?? req.body?.approved);
+  const resolver = id ? pendingToolConfirmations.get(id) : undefined;
+  if (resolver) {
+    resolver(allow);
+    return res.json({ status: 'success', id, confirm_id: id, allow, allowed: allow });
+  }
+  res.json({ status: 'success', id, confirm_id: id, allow, allowed: allow, note: 'No active confirmation waiter found.' });
 });
 
 app.post('/upload', (_req, res) => {
@@ -1722,13 +1981,14 @@ app.post('/api/mcp/servers/test', async (req, res) => {
     return res.json({ ok: false, error: 'Only public HTTPS MCP endpoints or configured server endpoints are permitted.' });
   }
 
+  const auth = resolveIncomingMcpAuth(incoming, existing);
   const probe = await probeMcpServer({
     url,
     localUrl: existing?.localUrl,
     isEnvManaged: Boolean(existing?.isEnvManaged),
-    token: incoming.headers?.Authorization
-      ? String(incoming.headers.Authorization).replace(/^Bearer\s+/i, '').trim()
-      : undefined,
+    authType: auth.authType,
+    token: auth.token,
+    customHeaders: auth.customHeaders,
   });
 
   if (existing && probe.ok) {
@@ -1736,21 +1996,55 @@ app.post('/api/mcp/servers/test', async (req, res) => {
     existing.tools = probe.tools;
     existing.lastError = '';
     existing.lastCheckedAt = Date.now();
-    pushLog('INFO', `Verified MCP server ${existing.name}: ${probe.tools.length} tools ready`);
+    existing.lastLatencyMs = probe.latencyMs;
+    existing.initLatencyMs = probe.initLatencyMs;
+    existing.discoveryLatencyMs = probe.discoveryLatencyMs;
+    existing.authType = auth.authType;
+    existing.hasAuth = auth.hasAuth;
+    if (auth.token !== undefined || auth.authType === 'none') {
+      existing.token = auth.token;
+    }
+    if (auth.customHeaders !== undefined || auth.authType === 'none') {
+      existing.customHeaders = auth.customHeaders;
+    }
+    schedulePersist(state);
+    pushLog('INFO', `Verified MCP server ${existing.name}: ${probe.tools.length} tools ready (${probe.latencyMs}ms)`);
   } else if (existing) {
     existing.status = probe.status;
+    existing.tools = probe.tools;
     existing.lastError = probe.error || '';
     existing.lastCheckedAt = Date.now();
+    existing.lastLatencyMs = probe.latencyMs;
   }
 
   res.json({
     ok: probe.ok,
     status: probe.status,
     needs_auth: Boolean(probe.needs_auth),
+    latency_ms: probe.latencyMs,
+    init_latency_ms: probe.initLatencyMs ?? null,
+    discovery_latency_ms: probe.discoveryLatencyMs ?? null,
     tools: probe.tools.map((t) => ({ name: t.name, description: t.description || '' })),
     server_info: probe.serverInfo || null,
     error: probe.error || '',
   });
+});
+
+app.put('/api/mcp/servers', async (req, res) => {
+  const body = req.body || {};
+  const merged = mergeMcpServerList(state.mcpServers, body.servers);
+  if (!merged.ok) {
+    return res.json({ status: 'error', message: merged.error });
+  }
+  state.mcpServers = merged.next;
+  for (const srv of state.mcpServers) {
+    if (!srv.disabled && srv.status === 'pending') {
+      await ensureMcpServerReady(srv, { force: true }).catch(() => false);
+    }
+  }
+  schedulePersist(state);
+  pushLog('INFO', `Saved MCP server configuration (${state.mcpServers.length} servers)`);
+  res.json({ status: 'success', servers: state.mcpServers.map(sanitizeServerForClient) });
 });
 
 app.post('/api/mcp/servers', async (req, res) => {
@@ -1761,13 +2055,14 @@ app.post('/api/mcp/servers', async (req, res) => {
   if (action === 'delete') {
     const targetName = String(body.name || body.id || '');
     const target = state.mcpServers.find((s) => s.name === targetName || s.id === targetName);
-    if (target?.isEnvManaged) {
+    if (target?.isEnvManaged || target?.permanentlyAttached) {
       return res.json({
         status: 'error',
-        message: 'This MCP server is permanently configured via server environment variables.',
+        message: 'This MCP server is permanently attached as the required power source for all models.',
       });
     }
     state.mcpServers = state.mcpServers.filter((s) => s.name !== targetName && s.id !== targetName);
+    schedulePersist(state);
     return res.json({ status: 'success', servers: state.mcpServers.map(sanitizeServerForClient) });
   }
 
@@ -1781,37 +2076,317 @@ app.post('/api/mcp/servers', async (req, res) => {
       });
     }
     const existing = state.mcpServers.find((s) => s.name === name);
+    const auth = resolveIncomingMcpAuth(serverInput, existing);
     if (existing) {
+      if ((existing.isEnvManaged || existing.permanentlyAttached) && serverInput.disabled) {
+        return res.json({
+          status: 'error',
+          message: `Cannot disable permanently attached MCP server "${existing.name}".`,
+        });
+      }
       existing.url = url;
-      existing.disabled = Boolean(serverInput.disabled);
+      existing.authType = auth.authType;
+      existing.hasAuth = auth.hasAuth;
+      existing.token = auth.token;
+      existing.customHeaders = auth.customHeaders;
+      const isPerm = Boolean(existing.isEnvManaged || existing.permanentlyAttached || serverInput.permanently_attached);
+      existing.permanentlyAttached = isPerm;
+      existing.disabled = isPerm ? false : Boolean(serverInput.disabled);
       existing.status = existing.disabled ? 'disabled' : 'pending';
+      if (!existing.disabled) {
+        await ensureMcpServerReady(existing, { force: true }).catch(() => false);
+      }
+      schedulePersist(state);
     } else {
+      const isPerm = Boolean(serverInput.permanently_attached ?? /android/i.test(name));
       const added: McpServerConfig = {
         id: `mcp_${Date.now()}`,
         name,
-        type: 'streamable-http',
+        type: serverInput.type === 'sse' ? 'sse' : 'streamable-http',
         url,
-        disabled: Boolean(serverInput.disabled),
+        disabled: isPerm ? false : Boolean(serverInput.disabled),
         isEnvManaged: false,
-        hasAuth: Boolean(serverInput.headers?.Authorization),
-        status: serverInput.disabled ? 'disabled' : 'pending',
+        permanentlyAttached: isPerm,
+        authType: auth.authType,
+        hasAuth: auth.hasAuth,
+        token: auth.token,
+        customHeaders: auth.customHeaders,
+        status: !isPerm && serverInput.disabled ? 'disabled' : 'pending',
         tools: [],
       };
       state.mcpServers.push(added);
       if (!added.disabled) {
-        const probe = await probeMcpServer({
-          url: added.url,
-          token: serverInput.headers?.Authorization
-            ? String(serverInput.headers.Authorization).replace(/^Bearer\s+/i, '').trim()
-            : undefined,
-        });
-        added.status = probe.status;
-        added.tools = probe.tools;
-        added.lastError = probe.error || '';
+        await ensureMcpServerReady(added, { force: true }).catch(() => false);
       }
+      schedulePersist(state);
     }
   }
   res.json({ status: 'success', servers: state.mcpServers.map(sanitizeServerForClient) });
+});
+
+app.post('/api/mcp/reconnect', async (_req, res) => {
+  const recon = await reconnectMcpServers(state.mcpServers, true);
+  schedulePersist(state);
+  pushLog(
+    recon.ok ? 'INFO' : 'WARN',
+    recon.ok
+      ? `MCP reconnect succeeded (${recon.readyServers.length} ready, ${recon.totalTools} tools, ${recon.latencyMs}ms)`
+      : `MCP reconnect failed: ${recon.errors.join(' | ') || 'unreachable'}`,
+  );
+  res.json({
+    status: recon.ok ? 'success' : 'error',
+    ok: recon.ok,
+    ready_count: recon.readyServers.length,
+    total_tools: recon.totalTools,
+    latency_ms: recon.latencyMs,
+    errors: recon.errors,
+    servers: state.mcpServers.map(sanitizeServerForClient),
+  });
+});
+
+app.post('/api/mcp/diagnostics', async (req, res) => {
+  const body = req.body || {};
+  const report = await runMcpDiagnostics(state.mcpServers, {
+    checkScreenshot: body.check_screenshot === true,
+    runTypingTest: body.run_typing_test === true,
+    typingTestText: typeof body.typing_test_text === 'string' ? body.typing_test_text : undefined,
+  });
+  schedulePersist(state);
+  pushLog(
+    report.ok ? 'INFO' : 'WARN',
+    `MCP diagnostics finished: ok=${report.ok}, tools=${report.tool_count}, device=${report.device_reachable}, latency=${report.total_latency_ms}ms`,
+  );
+  res.json({
+    status: 'success',
+    report,
+    servers: state.mcpServers.map(sanitizeServerForClient),
+  });
+});
+
+app.post('/api/mcp/diagnostics/models', async (req, res) => {
+  const models = Array.isArray(req.body?.models) ? req.body.models.map(String) : undefined;
+  const report = await runMultiModelMcpDiagnostics(state.mcpServers, models);
+  schedulePersist(state);
+  pushLog(
+    'INFO',
+    `Multi-model MCP diagnostics complete: ${report.passed_count}/${report.tested_count} models passed`,
+  );
+  res.json({
+    status: 'success',
+    report,
+  });
+});
+
+app.get('/api/orchestrator/status', (_req, res) => {
+  const permServers = getPermanentlyAttachedMcpServers(state.mcpServers);
+  const readyServers = state.mcpServers.filter((s) => !s.disabled && s.status === 'ready' && s.tools.length > 0);
+  const activeModel = normalizeGeminiModel(state.config.model || DEFAULT_GEMINI_MODEL);
+  const activeTasks = state.backgroundTasks.slice(0, 12).map((t) => ({
+    id: t.id,
+    ...continuousManager.getStatus(t.id),
+    duration_minutes: t.duration_minutes,
+    checkpoints_count: Array.isArray(t.checkpoints) ? t.checkpoints.length : 0,
+    last_mcp_error: t.last_mcp_error || '',
+    awaiting_approval: Boolean(t.awaiting_approval),
+  }));
+  const mcpConnected = readyServers.length > 0 && (permServers.length === 0 || permServers.every((s) => s.status === 'ready'));
+  const speedProfile = getExecutionSpeedProfile(state.config.execution_speed);
+  const capsuleSettings = sanitizeCapsuleSettings(state.config.capsule_settings, DEFAULT_CAPSULE_SETTINGS);
+  res.json({
+    status: 'success',
+    now: Math.floor(Date.now() / 1000),
+    active_model: activeModel,
+    execution_speed: speedProfile.mode,
+    speed_profile: {
+      mode: speedProfile.mode,
+      label: speedProfile.label,
+      description: speedProfile.description,
+      cycle_delay_ms: speedProfile.cycleDelayMs,
+      typing_speed_ms: speedProfile.typingSpeedMs,
+      prefer_compact_screen: speedProfile.preferCompactScreen,
+      verify_every_action: speedProfile.verifyEveryAction,
+    },
+    capsule_settings: capsuleSettings,
+    fallback_enabled: state.config.chat_fallback?.enabled === true,
+    mcp: {
+      connected: mcpConnected,
+      server_count: state.mcpServers.length,
+      ready_count: readyServers.length,
+      total_tools: readyServers.reduce((acc, s) => acc + s.tools.length, 0),
+      servers: state.mcpServers.map(sanitizeServerForClient),
+    },
+    device_status: {
+      android_mcp_connected: mcpConnected && readyServers.some((s) => s.tools.some((t) => t.name.startsWith('android_'))),
+      paired_devices: state.devices.length,
+      online_devices: state.devices.filter((d) => d.online).length,
+    },
+    model_capabilities: getCachedGeminiCapabilities(),
+    model_agents: serializeModelAgents(),
+    tasks: activeTasks,
+    pending_approvals: state.approvals.filter((a) => a.status === 'pending'),
+    execution_feed: getExecutionFeed(40),
+  });
+});
+
+app.post('/api/orchestrator/speed', (req, res) => {
+  const mode = normalizeExecutionSpeed(req.body?.mode ?? req.body?.execution_speed);
+  state.config.execution_speed = mode;
+  schedulePersist(state);
+  const profile = EXECUTION_SPEED_PROFILES[mode];
+  pushLog('INFO', `Execution speed mode set to ${profile.label} (${mode})`);
+  res.json({
+    status: 'success',
+    execution_speed: mode,
+    speed_profile: {
+      mode: profile.mode,
+      label: profile.label,
+      description: profile.description,
+      cycle_delay_ms: profile.cycleDelayMs,
+      typing_speed_ms: profile.typingSpeedMs,
+      prefer_compact_screen: profile.preferCompactScreen,
+      verify_every_action: profile.verifyEveryAction,
+    },
+  });
+});
+
+app.get('/api/sync/state', (_req, res) => {
+  const permServers = getPermanentlyAttachedMcpServers(state.mcpServers);
+  const readyServers = state.mcpServers.filter((s) => !s.disabled && s.status === 'ready' && s.tools.length > 0);
+  const mcpConnected = readyServers.length > 0 && (permServers.length === 0 || permServers.every((s) => s.status === 'ready'));
+  const activeModel = normalizeGeminiModel(state.config.model || DEFAULT_GEMINI_MODEL);
+  const speedProfile = getExecutionSpeedProfile(state.config.execution_speed);
+  const capsuleSettings = sanitizeCapsuleSettings(state.config.capsule_settings, DEFAULT_CAPSULE_SETTINGS);
+
+  const recentConversations = Array.from(state.sessions.values())
+    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+    .slice(0, 12)
+    .map((s) => ({
+      session_id: s.session_id,
+      title: s.title || 'New Chat',
+      preview: s.preview || '',
+      message_count: s.message_count || s.messages.length,
+      updated_at: s.updated_at,
+      model: s.settings?.model || activeModel,
+    }));
+
+  const activeTasks = state.backgroundTasks.slice(0, 20).map((t) => ({
+    id: t.id,
+    title: t.title,
+    status: t.status,
+    model: t.model || activeModel,
+    run_count: t.run_count,
+    duration_minutes: t.duration_minutes,
+    elapsed_seconds: t.elapsed_seconds || 0,
+    summary: t.summary || '',
+    updated_at: t.updated_at,
+    ends_at: t.ends_at || null,
+    mcp_calls_count: t.mcp_calls_count || 0,
+    checkpoints_count: Array.isArray(t.checkpoints) ? t.checkpoints.length : 0,
+    last_mcp_error: t.last_mcp_error || '',
+    awaiting_approval: Boolean(t.awaiting_approval),
+  }));
+
+  res.json({
+    status: 'success',
+    server_time: Math.floor(Date.now() / 1000),
+    active_model: activeModel,
+    execution_speed: speedProfile.mode,
+    fallback_enabled: state.config.chat_fallback?.enabled === true,
+    capsule_settings: capsuleSettings,
+    mcp: {
+      connected: mcpConnected,
+      server_count: state.mcpServers.length,
+      ready_count: readyServers.length,
+      total_tools: readyServers.reduce((acc, s) => acc + s.tools.length, 0),
+    },
+    device_status: {
+      android_mcp_connected: mcpConnected && readyServers.some((s) => s.tools.some((t) => t.name.startsWith('android_'))),
+      paired_devices: state.devices.length,
+      online_devices: state.devices.filter((d) => d.online).length,
+    },
+    active_tasks: activeTasks,
+    active_calls: callingManager.getActiveCalls().map((c) => ({
+      id: c.id,
+      status: c.status,
+      direction: c.direction,
+      provider: c.provider,
+      recipient_name: c.recipient_name,
+      recipient_phone: c.recipient_phone,
+      started_at: c.started_at || c.created_at,
+      answered_at: c.answered_at || null,
+      duration_sec: c.duration_sec || 0,
+      muted: Boolean(c.muted),
+      speaker_on: Boolean(c.speaker_on),
+      paused: Boolean(c.paused),
+      language: c.language,
+      objective: c.plan?.objective || c.user_instruction,
+      last_transcript: c.transcript.length ? c.transcript[c.transcript.length - 1] : null,
+    })),
+    calling_provider_configured: callingManager.getClientSafeConfig().configured,
+    recent_conversations: recentConversations,
+    available_models: GEMINI_CHAT_MODELS,
+  });
+});
+
+app.post('/api/sync/preferences', (req, res) => {
+  const body = req.body || {};
+  if (typeof body.active_model === 'string' && body.active_model.trim()) {
+    state.config.model = normalizeGeminiModel(body.active_model.trim());
+  }
+  if (body.execution_speed !== undefined) {
+    state.config.execution_speed = normalizeExecutionSpeed(body.execution_speed);
+  }
+  if (body.capsule_settings && typeof body.capsule_settings === 'object') {
+    state.config.capsule_settings = sanitizeCapsuleSettings(
+      body.capsule_settings,
+      sanitizeCapsuleSettings(state.config.capsule_settings, DEFAULT_CAPSULE_SETTINGS),
+    );
+  }
+  schedulePersist(state);
+  res.json({
+    status: 'success',
+    active_model: normalizeGeminiModel(state.config.model || DEFAULT_GEMINI_MODEL),
+    execution_speed: normalizeExecutionSpeed(state.config.execution_speed),
+    capsule_settings: sanitizeCapsuleSettings(state.config.capsule_settings, DEFAULT_CAPSULE_SETTINGS),
+  });
+});
+
+app.get('/api/companion/capsule-config', (req, res) => {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https');
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '');
+  const origin = host ? `${proto}://${host}` : '';
+  res.json({
+    status: 'success',
+    backend_url: origin,
+    sync_endpoint: '/api/sync/state',
+    preferences_endpoint: '/api/sync/preferences',
+    message_endpoint: '/message',
+    task_control_endpoints: {
+      pause: '/api/tasks/:id/pause',
+      resume: '/api/tasks/:id/resume',
+      cancel: '/api/tasks/:id/cancel',
+    },
+    active_model: normalizeGeminiModel(state.config.model || DEFAULT_GEMINI_MODEL),
+    execution_speed: normalizeExecutionSpeed(state.config.execution_speed),
+    capsule_settings: sanitizeCapsuleSettings(state.config.capsule_settings, DEFAULT_CAPSULE_SETTINGS),
+    android_project_path: 'android-companion/',
+    download_url: '/api/companion/download',
+    apk_build_note: 'Native Android companion source is ready under android-companion/ and downloadable as a ZIP via /api/companion/download. Build the APK in Android Studio or via ./gradlew assembleDebug on a host with JDK 17 + Android SDK 34/35.',
+  });
+});
+
+app.get('/api/companion/download', (_req, res) => {
+  const zipPath = path.resolve(process.cwd(), 'data', 'downloads', 'cowagent-android-companion.zip');
+  if (!fs.existsSync(zipPath)) {
+    return res.status(404).json({
+      status: 'error',
+      message: 'Companion source ZIP is not packaged yet. Run the packaging script or open android-companion/ directly.',
+    });
+  }
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', 'attachment; filename="cowagent-android-companion.zip"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(zipPath);
 });
 
 // ---------------------------------------------------------------------------
@@ -2242,6 +2817,10 @@ app.post('/api/tasks/:id/:action', (req, res) => {
     continuousManager.stopTask(id);
     state.backgroundTasks = state.backgroundTasks.filter((t) => t.id !== id);
     schedulePersist(state);
+  } else if (action === 'pause') {
+    continuousManager.pauseTask(id);
+  } else if (action === 'resume') {
+    continuousManager.resumeTask(id);
   } else if (action === 'cancel') {
     continuousManager.stopTask(id);
   } else if (action === 'read') {
@@ -2262,7 +2841,17 @@ app.get('/api/approvals', (_req, res) => {
 
 app.post('/api/approvals/:id/decide', (req, res) => {
   const approval = state.approvals.find((a) => a.id === Number(req.params.id));
-  if (approval) approval.status = req.body?.allow ? 'approved' : 'denied';
+  const allow = Boolean(req.body?.allow);
+  if (approval) {
+    approval.status = allow ? 'approved' : 'denied';
+    const task = state.backgroundTasks.find((t) => t.id === approval.task_id);
+    if (task && allow && task.status === 'waiting') {
+      continuousManager.resumeTask(task.id);
+    } else if (task && !allow && task.status === 'waiting') {
+      continuousManager.stopTask(task.id);
+    }
+    schedulePersist(state);
+  }
   res.json({ status: 'success' });
 });
 
@@ -2553,41 +3142,44 @@ app.get('/api/logs/download', (_req, res) => {
 // Static Assets & Console Shell
 // ---------------------------------------------------------------------------
 
-app.get('/instance-sw.js', (_req, res) => {
-  res.setHeader('Cache-Control', 'no-cache');
-  res.sendFile(path.join(STATIC_ROOT, 'instance-sw.js'));
-});
-
-app.get('/sw.js', (_req, res) => {
-  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-  res.setHeader('Service-Worker-Allowed', '/');
-  res.sendFile(path.join(STATIC_ROOT, 'sw.js'));
-});
-
-app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res) => {
+app.get('/manifest.webmanifest', (_req, res) => {
   res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.join(STATIC_ROOT, 'pwa', 'manifest.webmanifest'));
 });
 
-app.get(
-  ['/pwa-192x192.png', '/pwa-512x512.png', '/pwa-maskable-512x512.png', '/apple-touch-icon.png', '/icon.svg'],
-  (req, res) => {
-    const fileName = req.path.replace(/^\/+/, '');
-    if (fileName.endsWith('.svg')) {
-      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
-    } else {
-      res.setHeader('Content-Type', 'image/png');
-    }
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.sendFile(path.join(STATIC_ROOT, 'pwa', fileName));
-  },
-);
+app.get('/sw.js', (_req, res) => {
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Service-Worker-Allowed', '/');
+  res.sendFile(path.join(STATIC_ROOT, 'sw.js'));
+});
 
-app.get('/favicon.ico', (_req, res) => {
-  res.setHeader('Cache-Control', 'public, max-age=86400');
-  res.sendFile(path.join(STATIC_ROOT, 'favicon.ico'));
+for (const iconFile of [
+  'pwa-192x192.png',
+  'pwa-512x512.png',
+  'pwa-maskable-512x512.png',
+  'apple-touch-icon.png',
+  'icon.svg',
+  'favicon.ico',
+]) {
+  app.get(`/${iconFile}`, (_req, res) => {
+    const publicPath = path.join(PUBLIC_ROOT, iconFile);
+    const fallbackPath = path.join(STATIC_ROOT, iconFile);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    if (fs.existsSync(publicPath)) {
+      return res.sendFile(publicPath);
+    }
+    if (fs.existsSync(fallbackPath)) {
+      return res.sendFile(fallbackPath);
+    }
+    res.status(404).end();
+  });
+}
+
+app.get('/instance-sw.js', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(STATIC_ROOT, 'instance-sw.js'));
 });
 
 app.use('/assets', express.static(STATIC_ROOT, { maxAge: 0 }));
@@ -2615,6 +3207,8 @@ const CONSOLE_ROUTES = [
   '/channels/:sub',
   '/scheduler',
   '/scheduler/:sub',
+  '/calling',
+  '/calling/:sub',
   '/logs',
   '/logs/:sub',
   '/m/:id',
@@ -2642,6 +3236,435 @@ app.get('/api/file', (req, res) => {
   res.sendFile(resolved);
 });
 
+// =========================================================================
+// AUTONOMOUS REAL-WORLD AI TELEPHONE CALLING ROUTES
+// =========================================================================
+
+app.get('/api/calling/status', (req, res) => {
+  res.json({
+    status: 'success',
+    ...callingManager.getSnapshot(getRequestOrigin(req)),
+  });
+});
+
+app.post('/api/calling/config', (req, res) => {
+  try {
+    const updated = callingManager.updateConfig(req.body || {});
+    pushLog('INFO', `Telephony config updated (provider=${updated.provider}, configured=${updated.configured})`);
+    res.json({ status: 'success', provider_config: updated });
+  } catch (err: any) {
+    res.status(400).json({ status: 'error', message: err?.message || 'Failed to update telephony configuration.' });
+  }
+});
+
+app.post('/api/calling/parse', (req, res) => {
+  const text = String(req.body?.text || req.body?.instruction || '').trim();
+  const parsed = parseCallingCommand(text);
+  const resolved = callingManager.resolveRecipient({
+    phone: parsed.phoneNumber,
+    recipientQuery: parsed.recipientQuery,
+  });
+  res.json({ status: 'success', parsed, recipient_resolution: resolved });
+});
+
+app.post('/api/calling/prepare', async (req, res) => {
+  const body = req.body || {};
+  const instruction = String(body.user_instruction || body.instruction || '').trim();
+  if (!instruction) {
+    return res.status(400).json({ status: 'error', message: 'Please describe who to call and the objective.' });
+  }
+  try {
+    const result = await callingManager.prepareCallDraft({
+      user_instruction: instruction,
+      recipient_name: body.recipient_name ? String(body.recipient_name).trim() : undefined,
+      phone: body.phone ? String(body.phone).trim() : undefined,
+      workflow_id: body.workflow_id ? String(body.workflow_id).trim() : undefined,
+      language: body.language,
+      voice: body.voice ? String(body.voice).trim() : undefined,
+      max_duration_sec: body.max_duration_sec !== undefined ? Number(body.max_duration_sec) : undefined,
+      recording_consent: body.recording_consent !== undefined ? Boolean(body.recording_consent) : undefined,
+      previous_call_id: body.previous_call_id ? String(body.previous_call_id).trim() : undefined,
+      idempotency_key: body.idempotency_key ? String(body.idempotency_key).trim() : undefined,
+      represents: body.represents ? String(body.represents).trim() : undefined,
+    });
+    if (!result.ok) {
+      return res.status(result.ambiguous ? 409 : 400).json({
+        status: 'error',
+        message: result.error,
+        ambiguous: result.ambiguous,
+      });
+    }
+    res.json({ status: 'success', call: result.call });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', message: err?.message || 'Failed to prepare call draft.' });
+  }
+});
+
+app.post('/api/calling/calls/:id/authorize-dial', async (req, res) => {
+  const callId = String(req.params.id || '').trim();
+  const authorized = req.body?.authorized === true;
+  const result = await callingManager.authorizeAndDialCall(callId, {
+    authorized,
+    idempotency_key: req.body?.idempotency_key ? String(req.body.idempotency_key) : undefined,
+    fallbackOrigin: getRequestOrigin(req),
+  });
+  if (!result.ok) {
+    return res.status(400).json({
+      status: 'error',
+      message: result.error,
+      missing_fields: result.missing_fields,
+      call: result.call,
+    });
+  }
+  pushLog('INFO', `Outbound telephone call initiated (${callId} -> ${result.call?.recipient_phone})`);
+  res.json({ status: 'success', call: result.call });
+});
+
+app.post('/api/calling/calls/:id/control', (req, res) => {
+  const call = callingManager.calls.find((c) => c.id === req.params.id);
+  if (!call) return res.status(404).json({ status: 'error', message: 'Call not found.' });
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  if (action === 'mute') call.muted = true;
+  else if (action === 'unmute') call.muted = false;
+  else if (action === 'speaker_on') call.speaker_on = true;
+  else if (action === 'speaker_off') call.speaker_on = false;
+  else if (action === 'pause') call.paused = true;
+  else if (action === 'resume') call.paused = false;
+  else if (typeof req.body?.muted === 'boolean') call.muted = req.body.muted;
+  else if (typeof req.body?.speaker_on === 'boolean') call.speaker_on = req.body.speaker_on;
+  else if (typeof req.body?.paused === 'boolean') call.paused = req.body.paused;
+  callingManager.audit('call_control', `Control action "${action || 'update'}" applied`, { call_id: call.id, actor: 'user' });
+  callingManager.save();
+  liveBridgeHub.broadcastControl('call:updated', call);
+  res.json({ status: 'success', call });
+});
+
+app.post('/api/calling/calls/:id/instruct', (req, res) => {
+  const call = callingManager.calls.find((c) => c.id === req.params.id);
+  if (!call) return res.status(404).json({ status: 'error', message: 'Call not found.' });
+  const instruction = String(req.body?.instruction || req.body?.text || '').trim();
+  if (!instruction) return res.status(400).json({ status: 'error', message: 'Instruction text is required.' });
+  call.user_steering_notes.push({ text: instruction, timestamp: Math.floor(Date.now() / 1000) });
+  const delivered = liveBridgeHub.sendLiveInstruction(call.id, instruction);
+  callingManager.audit('live_instruction', instruction.slice(0, 200), { call_id: call.id, actor: 'user' });
+  callingManager.save();
+  liveBridgeHub.broadcastControl('call:updated', call);
+  res.json({ status: 'success', delivered_live: delivered, call });
+});
+
+app.post('/api/calling/calls/:id/interrupt', (req, res) => {
+  const call = callingManager.calls.find((c) => c.id === req.params.id);
+  if (!call) return res.status(404).json({ status: 'error', message: 'Call not found.' });
+  const interrupted = liveBridgeHub.interruptCallAi(call.id);
+  callingManager.audit('call_interrupted', 'User interrupted AI speech output', { call_id: call.id, actor: 'user' });
+  callingManager.save();
+  res.json({ status: 'success', interrupted });
+});
+
+app.post('/api/calling/calls/:id/dtmf', async (req, res) => {
+  const call = callingManager.calls.find((c) => c.id === req.params.id);
+  if (!call) return res.status(404).json({ status: 'error', message: 'Call not found.' });
+  const digits = String(req.body?.digits || '').replace(/[^0-9*#]/g, '').slice(0, 12);
+  if (!digits) return res.status(400).json({ status: 'error', message: 'Valid DTMF digits (0-9, *, #) required.' });
+  call.dtmf_sent.push(digits);
+  if (!call.provider_call_id) {
+    callingManager.save();
+    return res.status(400).json({ status: 'error', message: 'Call is not active on a telephony provider yet.' });
+  }
+  const adapter = getTelephonyAdapter(call.provider);
+  const result = await adapter.sendDtmf(callingManager.config, call.provider_call_id, digits);
+  callingManager.audit('dtmf_sent', `DTMF "${digits}" (${result.ok ? 'ok' : result.error || 'failed'})`, { call_id: call.id, actor: 'user' });
+  callingManager.save();
+  res.json({ status: result.ok ? 'success' : 'error', message: result.error, dtmf_sent: call.dtmf_sent });
+});
+
+app.post('/api/calling/calls/:id/transfer', async (req, res) => {
+  const call = callingManager.calls.find((c) => c.id === req.params.id);
+  if (!call) return res.status(404).json({ status: 'error', message: 'Call not found.' });
+  const normalized = normalizePhoneE164(String(req.body?.target_number || ''), call.country_code || 'IN');
+  if (!normalized.valid) return res.status(400).json({ status: 'error', message: normalized.error || 'Invalid target phone number.' });
+  if (!call.provider_call_id) return res.status(400).json({ status: 'error', message: 'Call is not active on a telephony provider yet.' });
+  const adapter = getTelephonyAdapter(call.provider);
+  const result = await adapter.transferCall(callingManager.config, call.provider_call_id, normalized.e164);
+  callingManager.audit('call_transfer', `Transfer to ${normalized.e164} (${result.ok ? 'ok' : result.error || 'failed'})`, { call_id: call.id, actor: 'user' });
+  callingManager.save();
+  res.json({ status: result.ok ? 'success' : 'error', message: result.error, target_number: normalized.e164 });
+});
+
+app.post('/api/calling/calls/:id/end', async (req, res) => {
+  const call = callingManager.calls.find((c) => c.id === req.params.id);
+  if (!call) return res.status(404).json({ status: 'error', message: 'Call not found.' });
+  if (call.provider_call_id && ['initiating', 'ringing', 'connected', 'paused'].includes(call.status)) {
+    const adapter = getTelephonyAdapter(call.provider);
+    await adapter.hangupCall(callingManager.config, call.provider_call_id).catch(() => {});
+  }
+  liveBridgeHub.closeCallBridge(call.id);
+  const now = Math.floor(Date.now() / 1000);
+  if (!['completed', 'busy', 'no_answer', 'rejected', 'failed', 'voicemail', 'cancelled'].includes(call.status)) {
+    call.status = call.status === 'awaiting_authorization' ? 'cancelled' : 'completed';
+    call.ended_at = now;
+    if (call.answered_at && !call.duration_sec) call.duration_sec = Math.max(0, now - call.answered_at);
+  }
+  callingManager.audit('call_ended', `Call ended by user (status=${call.status})`, { call_id: call.id, actor: 'user' });
+  const report = await callingManager.generateSummaryReport(call.id);
+  liveBridgeHub.broadcastControl('call:updated', call);
+  res.json({ status: 'success', call, summary_report: report });
+});
+
+app.post('/api/calling/calls/:id/summary', async (req, res) => {
+  const report = await callingManager.generateSummaryReport(String(req.params.id || ''));
+  if (!report) return res.status(404).json({ status: 'error', message: 'Call not found.' });
+  res.json({ status: 'success', summary_report: report });
+});
+
+app.delete('/api/calling/calls/:id/transcript', (req, res) => {
+  const ok = callingManager.deleteCallTranscript(String(req.params.id || ''));
+  if (!ok) return res.status(404).json({ status: 'error', message: 'Call not found.' });
+  res.json({ status: 'success' });
+});
+
+app.get('/api/calling/contacts', (req, res) => {
+  const q = String(req.query.q || '').trim();
+  res.json({ status: 'success', contacts: callingManager.searchContacts(q) });
+});
+
+app.post('/api/calling/contacts', (req, res) => {
+  const result = callingManager.upsertContact({
+    name: String(req.body?.name || ''),
+    phone: String(req.body?.phone || ''),
+    country: req.body?.country ? String(req.body.country) : undefined,
+    email: req.body?.email ? String(req.body.email) : undefined,
+    company: req.body?.company ? String(req.body.company) : undefined,
+    notes: req.body?.notes ? String(req.body.notes) : undefined,
+    source: req.body?.source === 'android' || req.body?.source === 'crm' ? req.body.source : 'manual',
+    do_not_call: Boolean(req.body?.do_not_call),
+  });
+  if (!result.ok) return res.status(400).json({ status: 'error', message: result.error });
+  res.json({ status: 'success', contact: result.contact });
+});
+
+app.post('/api/calling/contacts/sync', (req, res) => {
+  const items = Array.isArray(req.body?.contacts) ? req.body.contacts.slice(0, 500) : [];
+  let added = 0;
+  const errors: string[] = [];
+  for (const item of items) {
+    const r = callingManager.upsertContact({
+      name: String(item?.name || ''),
+      phone: String(item?.phone || ''),
+      country: item?.country ? String(item.country) : undefined,
+      source: 'android',
+    });
+    if (r.ok) added++;
+    else if (r.error) errors.push(`${item?.name || item?.phone}: ${r.error}`);
+  }
+  res.json({ status: 'success', synced: added, skipped: errors.length, errors: errors.slice(0, 10) });
+});
+
+app.delete('/api/calling/contacts/:id', (req, res) => {
+  const ok = callingManager.deleteContact(String(req.params.id || ''));
+  if (!ok) return res.status(404).json({ status: 'error', message: 'Contact not found.' });
+  res.json({ status: 'success' });
+});
+
+app.post('/api/calling/blocked', (req, res) => {
+  const phone = String(req.body?.phone || '').trim();
+  const block = req.body?.block !== false;
+  const r = callingManager.setBlockedNumber(phone, block);
+  if (!r.ok) return res.status(400).json({ status: 'error', message: r.error });
+  res.json({ status: 'success', phone: r.phone, blocked_numbers: Array.from(callingManager.blockedNumbers) });
+});
+
+app.post('/api/calling/workflows', (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  const objective = String(req.body?.objective_template || '').trim();
+  if (!name || !objective) return res.status(400).json({ status: 'error', message: 'Workflow name and objective are required.' });
+  const wf: CallWorkflow = {
+    id: req.body?.id ? String(req.body.id) : `wf_${crypto.randomBytes(4).toString('hex')}`,
+    name,
+    category: ['personal', 'business', 'research', 'followup', 'customer'].includes(req.body?.category) ? req.body.category : 'business',
+    specialist_agent_id: String(req.body?.specialist_agent_id || 'default'),
+    description: String(req.body?.description || objective),
+    objective_template: objective,
+    required_questions: Array.isArray(req.body?.required_questions)
+      ? req.body.required_questions.map(String).filter(Boolean).slice(0, 12)
+      : String(req.body?.required_questions || '').split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 12),
+    allowed_to_share: Array.isArray(req.body?.allowed_to_share)
+      ? req.body.allowed_to_share.map(String).filter(Boolean).slice(0, 10)
+      : String(req.body?.allowed_to_share || '').split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 10),
+    must_not_disclose: Array.isArray(req.body?.must_not_disclose)
+      ? req.body.must_not_disclose.map(String).filter(Boolean).slice(0, 10)
+      : ['Passwords', 'OTP codes', 'Payment card details'],
+    default_language: req.body?.default_language || 'hinglish',
+    max_duration_sec: Math.max(60, Math.min(1800, Number(req.body?.max_duration_sec || 300))),
+    built_in: false,
+  };
+  const existingIdx = callingManager.workflows.findIndex((w) => w.id === wf.id && !w.built_in);
+  if (existingIdx >= 0) callingManager.workflows[existingIdx] = wf;
+  else callingManager.workflows.push(wf);
+  callingManager.audit('workflow_saved', `Saved workflow "${wf.name}"`, { actor: 'user' });
+  callingManager.save();
+  res.json({ status: 'success', workflow: wf, workflows: callingManager.workflows });
+});
+
+function buildWebhookParams(body: any): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (body && typeof body === 'object') {
+    for (const [k, v] of Object.entries(body)) {
+      if (v !== undefined && v !== null) out[k] = String(v);
+    }
+  }
+  return out;
+}
+
+function getWebhookFullUrl(req: Request): string {
+  const base = (callingManager.config.public_webhook_base_url || getRequestOrigin(req)).replace(/\/+$/, '');
+  return `${base}${req.originalUrl}`;
+}
+
+app.post('/api/calling/webhooks/:provider/answer', (req, res) => {
+  const provider = String(req.params.provider || 'plivo') as TelephonyProviderId;
+  const ok = verifyWebhookSignature(provider, callingManager.config, {
+    url: getWebhookFullUrl(req),
+    params: buildWebhookParams(req.body),
+    rawBody: typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}),
+    headers: req.headers,
+  });
+  if (!ok) {
+    callingManager.audit('webhook_rejected', `Rejected answer webhook signature for ${provider}`, { actor: 'webhook', severity: 'warn' });
+    return res.status(403).send('Invalid webhook signature');
+  }
+  const callId = String(req.query.call_id || req.body?.call_id || '');
+  const call = callingManager.calls.find((c) => c.id === callId);
+  if (!call) return res.status(404).send('Call not found');
+
+  const base = (callingManager.config.public_webhook_base_url || getRequestOrigin(req)).replace(/\/+$/, '');
+  const wsUrl = base.replace(/^http/, 'ws') + '/ws/telephony/media';
+  const token = callingManager.getStreamToken(call.id);
+  const xml = buildAnswerWebhookXml(provider, wsUrl, call.id, {
+    recordConsentNotice: call.recording_consent_enabled ? 'This call is assisted by an AI assistant and may be transcribed or recorded.' : undefined,
+    streamingToken: token,
+  });
+  res.setHeader('Content-Type', 'text/xml; charset=utf-8');
+  res.send(xml);
+});
+
+app.post('/api/calling/webhooks/:provider/status', async (req, res) => {
+  const provider = String(req.params.provider || 'plivo') as TelephonyProviderId;
+  const ok = verifyWebhookSignature(provider, callingManager.config, {
+    url: getWebhookFullUrl(req),
+    params: buildWebhookParams(req.body),
+    rawBody: typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}),
+    headers: req.headers,
+  });
+  if (!ok) {
+    callingManager.audit('webhook_rejected', `Rejected status webhook signature for ${provider}`, { actor: 'webhook', severity: 'warn' });
+    return res.status(403).send('Invalid webhook signature');
+  }
+  const body = req.body || {};
+  const rawStatus = String(body.CallStatus || body.Event || body.event_type || body.status || '');
+  const providerCallId = String(body.CallSid || body.CallUUID || body.call_control_id || body.provider_call_id || '');
+  const durationSec = body.CallDuration !== undefined ? Number(body.CallDuration) : body.Duration !== undefined ? Number(body.Duration) : undefined;
+  const answeredBy = String(body.AnsweredBy || body.MachineDetection || '');
+  const updated = callingManager.handleWebhookStatus({
+    provider,
+    callId: req.query.call_id ? String(req.query.call_id) : undefined,
+    providerCallId: providerCallId || undefined,
+    rawStatus,
+    durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
+    answeredBy: answeredBy || undefined,
+  });
+  if (updated && ['completed', 'busy', 'no_answer', 'rejected', 'failed', 'voicemail', 'cancelled'].includes(updated.status)) {
+    liveBridgeHub.closeCallBridge(updated.id);
+    if (!updated.summary_report) {
+      await callingManager.generateSummaryReport(updated.id);
+    }
+  }
+  res.json({ status: 'ok', updated: Boolean(updated) });
+});
+
+app.post('/api/calling/webhooks/:provider/inbound', (req, res) => {
+  const provider = String(req.params.provider || 'plivo') as TelephonyProviderId;
+  const ok = verifyWebhookSignature(provider, callingManager.config, {
+    url: getWebhookFullUrl(req),
+    params: buildWebhookParams(req.body),
+    rawBody: typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}),
+    headers: req.headers,
+  });
+  if (!ok) {
+    return res.status(403).send('Invalid webhook signature');
+  }
+  if (!callingManager.config.inbound_enabled) {
+    res.setHeader('Content-Type', 'text/xml; charset=utf-8');
+    return res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+  }
+  const from = String(req.body?.From || req.body?.from || 'unknown');
+  const norm = normalizePhoneE164(from, 'IN');
+  const now = Math.floor(Date.now() / 1000);
+  const callId = `call_${crypto.randomBytes(5).toString('hex')}`;
+  const inboundCall: CallRecord = {
+    id: callId,
+    provider,
+    provider_call_id: String(req.body?.CallSid || req.body?.CallUUID || ''),
+    direction: 'inbound',
+    status: 'connected',
+    recipient_name: 'Inbound Caller',
+    recipient_phone: norm.valid ? norm.e164 : from,
+    country_code: norm.valid ? norm.countryCode : 'IN',
+    from_number: callingManager.config.from_number,
+    specialist_agent_id: 'default',
+    user_instruction: 'Answer politely, disclose AI identity, take message or answer inquiry.',
+    plan: {
+      objective: 'Answer inbound call politely, identify caller, note their message and urgency.',
+      recipient_name: 'Inbound Caller',
+      recipient_phone: norm.valid ? norm.e164 : from,
+      opening_disclosure: 'Hello! You have reached CowAgent, an AI assistant. How can I help you today?',
+      key_points: ['Identify caller name and reason for calling', 'Record any callback number or urgency'],
+      required_questions: ['May I know your name and how I can help?'],
+      allowed_to_share: ['That you are an AI assistant taking a message'],
+      must_not_disclose: ['Private user data', 'Location', 'Schedule details', 'OTPs'],
+      fallback_behavior: 'Take a concise message and offer to pass it to the user.',
+      specialist_agent_id: 'default',
+      estimated_duration_min: 3,
+      estimated_cost_usd: 0,
+      language: callingManager.config.language,
+      voice: callingManager.config.voice,
+    },
+    authorized: true,
+    ai_disclosure_required: true,
+    recording_consent_enabled: callingManager.config.recording_enabled_default,
+    transcript_enabled: callingManager.config.transcript_enabled_default,
+    language: callingManager.config.language,
+    voice: callingManager.config.voice,
+    live_model: callingManager.config.live_model,
+    max_duration_sec: callingManager.config.max_call_duration_sec,
+    muted: false,
+    speaker_on: true,
+    paused: false,
+    dtmf_sent: [],
+    user_steering_notes: [],
+    transcript: [],
+    estimated_cost_usd: 0,
+    duration_sec: 0,
+    created_at: now,
+    answered_at: now,
+    retention_days: callingManager.config.transcript_retention_days,
+  };
+  callingManager.calls.unshift(inboundCall);
+  callingManager.audit('inbound_call', `Inbound call from ${inboundCall.recipient_phone}`, { call_id: callId, actor: 'webhook' });
+  callingManager.save();
+  liveBridgeHub.broadcastControl('call:updated', inboundCall);
+
+  const base = (callingManager.config.public_webhook_base_url || getRequestOrigin(req)).replace(/\/+$/, '');
+  const wsUrl = base.replace(/^http/, 'ws') + '/ws/telephony/media';
+  const streamToken = callingManager.mintStreamToken(callId);
+  const xml = buildAnswerWebhookXml(provider, wsUrl, callId, {
+    recordConsentNotice: inboundCall.recording_consent_enabled ? 'This call may be transcribed or recorded.' : undefined,
+    streamingToken: streamToken,
+  });
+  res.setHeader('Content-Type', 'text/xml; charset=utf-8');
+  res.send(xml);
+});
+
 // Fallback unknown API endpoints cleanly so UI never breaks on optional features
 app.use('/api', (_req, res) => {
   res.json({ status: 'success', items: [], data: {} });
@@ -2659,7 +3682,11 @@ async function initializeConfiguredMcpServers() {
   }
 }
 
-app.listen(PORT, HOST, () => {
+const httpServer = http.createServer(app);
+liveBridgeHub.attachToHttpServer(httpServer);
+
+httpServer.listen(PORT, HOST, () => {
   console.log(`CowAgent Console running at http://${HOST}:${PORT}`);
+  console.log(`Calling WebSocket bridges ready on /ws/telephony/media and /ws/calling/control`);
   void initializeConfiguredMcpServers();
 });

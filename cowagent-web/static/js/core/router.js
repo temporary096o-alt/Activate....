@@ -30,6 +30,7 @@ const ROUTE_PATHS = {
     knowledge: 'knowledge',
     channels:  'integrations',
     tasks:     'scheduler',
+    calling:   'calling',
     logs:      'logs',
 };
 
@@ -55,6 +56,7 @@ const ROUTE_TABS = {
     tasks:     ['board', 'tasks', 'records'],
     knowledge: ['docs', 'graph'],
     channels:  ['channels', 'users', 'settings'],
+    calling:   ['dialer', 'history', 'contacts', 'workflows', 'provider'],
 };
 
 // The tab a view opens on when the route does not name one. It is left out of
@@ -67,6 +69,7 @@ const ROUTE_DEFAULT_TABS = {
     tasks:     'tasks',
     knowledge: 'docs',
     channels:  'channels',
+    calling:   'dialer',
 };
 
 // With background tasks on, the tasks view lands on the board, so that is the
@@ -152,6 +155,7 @@ function _routeApplyTab(view, tab) {
     else if (view === 'tasks') switchTasksTab(tab);
     else if (view === 'knowledge') switchKnowledgeTab(tab);
     else if (view === 'channels') setChannelsTab(tab);
+    else if (view === 'calling') switchCallingTab(tab);
     else if (ROUTE_ITEM_VIEWS[view]) navigateTo(view, tab);
 }
 

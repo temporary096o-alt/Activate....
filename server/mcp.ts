@@ -1,7 +1,11 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import dotenv from 'dotenv';
+import { maskSecret } from './credentials.ts';
+
+export type McpAuthType = 'none' | 'bearer' | 'custom_header';
 
 export interface McpToolDef {
   name: string;
@@ -19,12 +23,20 @@ export interface McpServerConfig {
   args?: string[];
   disabled?: boolean;
   isEnvManaged?: boolean;
+  authType?: McpAuthType;
   hasAuth?: boolean;
+  token?: string;
+  customHeaders?: Record<string, string>;
   permanentlyAttached?: boolean;
   status: 'ready' | 'pending' | 'failed' | 'needs_auth' | 'disabled';
   tools: McpToolDef[];
   lastError?: string;
   lastCheckedAt?: number;
+  lastLatencyMs?: number;
+  initLatencyMs?: number;
+  discoveryLatencyMs?: number;
+  protocolVersion?: string;
+  serverInfo?: Record<string, any>;
 }
 
 export interface GeminiFunctionTool {
@@ -113,6 +125,7 @@ export function getEnvMcpConfig(): McpServerConfig | null {
     disabled: false,
     isEnvManaged: true,
     permanentlyAttached: true,
+    authType: env.token ? 'bearer' : 'none',
     hasAuth: Boolean(env.token),
     status: 'pending',
     tools: [],
@@ -178,63 +191,111 @@ function parseMcpRpcBody(raw: string): any {
   throw new Error('Invalid MCP server response format');
 }
 
+const mcpSessionCache = new Map<string, string>();
+
+function sessionCacheKey(endpoint: string, token?: string, customHeaders?: Record<string, string>): string {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${endpoint}|${token || ''}|${JSON.stringify(customHeaders || {})}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `${endpoint}#${hash}`;
+}
+
 export async function mcpJsonRpc(
   endpoint: string,
   method: string,
   params: Record<string, any> = {},
-  options: { token?: string; timeoutMs?: number; allowConfigured?: boolean } = {},
+  options: {
+    token?: string;
+    customHeaders?: Record<string, string>;
+    timeoutMs?: number;
+    allowConfigured?: boolean;
+    useSessionCache?: boolean;
+  } = {},
 ): Promise<any> {
   if (!isAllowedMcpUrl(endpoint, options.allowConfigured !== false)) {
     throw new Error('MCP endpoint URL is not permitted.');
   }
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'application/json, text/event-stream',
-    'ngrok-skip-browser-warning': 'true',
+  const cacheKey = sessionCacheKey(endpoint, options.token, options.customHeaders);
+  const attempt = async (allowCachedSession: boolean): Promise<any> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'ngrok-skip-browser-warning': 'true',
+    };
+    if (options.customHeaders) {
+      for (const [k, v] of Object.entries(options.customHeaders)) {
+        const key = String(k || '').trim();
+        const val = String(v ?? '').trim();
+        if (key && val && !/^host$|^content-length$/i.test(key)) {
+          headers[key] = val;
+        }
+      }
+    }
+    if (options.token) {
+      headers.Authorization = `Bearer ${options.token}`;
+    }
+
+    const cachedSessionId = allowCachedSession && options.useSessionCache !== false
+      ? mcpSessionCache.get(cacheKey)
+      : undefined;
+    if (cachedSessionId && method !== 'initialize') {
+      headers['mcp-session-id'] = cachedSessionId;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: Date.now(),
+          method,
+          params,
+        }),
+        signal: controller.signal,
+      });
+
+      const returnedSessionId = res.headers.get('mcp-session-id');
+      if (returnedSessionId && options.useSessionCache !== false) {
+        mcpSessionCache.set(cacheKey, returnedSessionId);
+      }
+
+      if ((res.status === 404 || res.status === 400) && cachedSessionId && allowCachedSession) {
+        mcpSessionCache.delete(cacheKey);
+        return attempt(false);
+      }
+
+      const text = await res.text();
+      if (text.length > MAX_RESPONSE_BYTES) {
+        throw new Error('MCP response exceeded maximum allowed size.');
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        const err: any = new Error(`MCP authentication failed (HTTP ${res.status})`);
+        err.needsAuth = true;
+        throw err;
+      }
+      if (!res.ok) {
+        throw new Error(`MCP HTTP ${res.status}: ${text.slice(0, 200)}`);
+      }
+
+      const parsed = parseMcpRpcBody(text);
+      if (parsed.error) {
+        throw new Error(parsed.error.message || JSON.stringify(parsed.error));
+      }
+      return parsed.result;
+    } finally {
+      clearTimeout(timeout);
+    }
   };
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
-  }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: Date.now(),
-        method,
-        params,
-      }),
-      signal: controller.signal,
-    });
-
-    const text = await res.text();
-    if (text.length > MAX_RESPONSE_BYTES) {
-      throw new Error('MCP response exceeded maximum allowed size.');
-    }
-
-    if (res.status === 401 || res.status === 403) {
-      const err: any = new Error(`MCP authentication failed (HTTP ${res.status})`);
-      err.needsAuth = true;
-      throw err;
-    }
-    if (!res.ok) {
-      throw new Error(`MCP HTTP ${res.status}: ${text.slice(0, 200)}`);
-    }
-
-    const parsed = parseMcpRpcBody(text);
-    if (parsed.error) {
-      throw new Error(parsed.error.message || JSON.stringify(parsed.error));
-    }
-    return parsed.result;
-  } finally {
-    clearTimeout(timeout);
-  }
+  return attempt(true);
 }
 
 export function sanitizeSchemaForGemini(schema: any): Record<string, any> {
@@ -306,6 +367,7 @@ const CORE_ANDROID_TOOLS = new Set([
   'android_find_nodes',
   'android_get_node_details',
   'android_type_append_text',
+  'android_type_insert_text',
   'android_type_clear_text',
   'android_type_replace_text',
   'android_press_key',
@@ -316,9 +378,13 @@ const CORE_ANDROID_TOOLS = new Set([
   'android_wait_for_idle',
   'android_swipe',
   'android_scroll',
+  'android_scroll_to_node',
+  'android_long_press',
   'android_press_back',
   'android_press_home',
   'android_wake_screen',
+  'android_send_intent',
+  'android_open_uri',
   'android_notification_list',
   'android_notification_open',
   'android_notification_reply',
@@ -330,7 +396,7 @@ const CORE_ANDROID_TOOLS = new Set([
 export function selectRelevantMcpTools(
   tools: McpToolDef[],
   prompt: string,
-  maxTools = 36,
+  maxTools = 45,
 ): McpToolDef[] {
   if (tools.length <= maxTools) return tools;
   const q = prompt.toLowerCase();
@@ -354,12 +420,19 @@ export function selectRelevantMcpTools(
 }
 
 export function toGeminiFunctionTools(tools: McpToolDef[]): GeminiFunctionTool[] {
-  return tools.map((t) => ({
-    type: 'function',
-    name: t.name,
-    description: (t.description || `Execute MCP tool ${t.name}`).slice(0, 320),
-    parameters: sanitizeSchemaForGemini(t.inputSchema),
-  }));
+  const out: GeminiFunctionTool[] = [];
+  const seen = new Set<string>();
+  for (const t of tools) {
+    if (!t?.name || seen.has(t.name)) continue;
+    seen.add(t.name);
+    out.push({
+      type: 'function',
+      name: t.name,
+      description: (t.description || `Execute MCP tool ${t.name}`).slice(0, 320),
+      parameters: sanitizeSchemaForGemini(t.inputSchema),
+    });
+  }
+  return out;
 }
 
 export function getFastAndroidMacroTools(): GeminiFunctionTool[] {
@@ -459,8 +532,17 @@ export async function executeFastTypeAndSend(
   const steps: Array<{ step: string; ok: boolean; detail?: string }> = [];
   const toolNames = new Set(server.tools.map((t) => t.name));
 
-  // 1. Focus field and optionally clear first
-  if (Object.keys(targetSelector).length > 0 && args.clear_first && toolNames.has('android_type_clear_text')) {
+  // 1. Focus the input node cleanly so paste or instant typing lands inside the right field
+  const hasSelector = Object.keys(targetSelector).length > 0;
+  if (hasSelector && toolNames.has('android_click_node')) {
+    try {
+      await callMcpTool(server, 'android_click_node', targetSelector);
+      steps.push({ step: 'focus_field', ok: true });
+    } catch (err: any) {
+      steps.push({ step: 'focus_field', ok: false, detail: err?.message });
+    }
+  }
+  if (hasSelector && args.clear_first && toolNames.has('android_type_clear_text')) {
     try {
       await callMcpTool(server, 'android_type_clear_text', targetSelector);
       steps.push({ step: 'clear', ok: true });
@@ -475,14 +557,14 @@ export async function executeFastTypeAndSend(
     try {
       await callMcpTool(server, 'android_set_clipboard', { text });
       steps.push({ step: 'set_clipboard', ok: true });
-      if (Object.keys(targetSelector).length > 0 && toolNames.has('android_perform_node_action')) {
-        for (const actionLabel of ['Paste', 'ACTION_PASTE', 'paste']) {
+      if (hasSelector && toolNames.has('android_perform_node_action')) {
+        for (const actionLabel of ['ACTION_PASTE', 'Paste']) {
           try {
             const pasteRes = await callMcpTool(server, 'android_perform_node_action', {
               ...targetSelector,
               action: actionLabel,
             });
-            if (!/not found|unknown action|not available|error/i.test(pasteRes)) {
+            if (!/not found|unknown action|not available|error|false/i.test(pasteRes)) {
               typed = true;
               steps.push({ step: `paste:${actionLabel}`, ok: true });
               break;
@@ -499,7 +581,16 @@ export async function executeFastTypeAndSend(
 
   // 3. Fallback / primary fast typing at 10ms/char, 0 variance (25x faster than default 250ms!)
   if (!typed) {
-    if (toolNames.has('android_type_append_text')) {
+    if (args.clear_first && toolNames.has('android_type_replace_text')) {
+      const replaceRes = await callMcpTool(server, 'android_type_replace_text', {
+        ...targetSelector,
+        text,
+        typing_speed: MACHINE_TYPING_SPEED_MS,
+        typing_speed_variance: MACHINE_TYPING_VARIANCE_MS,
+      });
+      typed = true;
+      steps.push({ step: 'fast_replace_10ms', ok: true, detail: replaceRes.slice(0, 220) });
+    } else if (toolNames.has('android_type_append_text')) {
       const appendRes = await callMcpTool(server, 'android_type_append_text', {
         ...targetSelector,
         text,
@@ -559,24 +650,43 @@ export async function probeMcpServer(server: {
   url?: string;
   localUrl?: string;
   isEnvManaged?: boolean;
+  authType?: McpAuthType;
   token?: string;
-}): Promise<{ ok: boolean; status: McpServerConfig['status']; tools: McpToolDef[]; serverInfo?: any; error?: string; needs_auth?: boolean }> {
+  customHeaders?: Record<string, string>;
+}): Promise<{
+  ok: boolean;
+  status: McpServerConfig['status'];
+  tools: McpToolDef[];
+  serverInfo?: any;
+  protocolVersion?: string;
+  latencyMs: number;
+  initLatencyMs?: number;
+  discoveryLatencyMs?: number;
+  error?: string;
+  needs_auth?: boolean;
+}> {
   const env = resolveMcpRuntimeEnv();
+  const authType = server.authType || (server.token ? 'bearer' : 'none');
   const token = server.isEnvManaged
     ? env.token
-    : (server.token || '').trim();
+    : authType === 'none'
+      ? ''
+      : (server.token || '').trim();
+  const customHeaders = authType === 'custom_header' ? server.customHeaders : undefined;
   const candidates = [server.url, server.localUrl]
     .filter((u): u is string => Boolean(u && u.trim() && !isPlaceholderMcpUrl(u)));
 
   if (candidates.length === 0) {
-    return { ok: false, status: 'failed', tools: [], error: 'No valid MCP endpoint URL configured.' };
+    return { ok: false, status: 'failed', tools: [], latencyMs: 0, error: 'No valid MCP endpoint URL configured.' };
   }
 
   let lastError = 'Unable to reach MCP server.';
   let needsAuth = false;
+  const startedAt = Date.now();
 
   for (const endpoint of candidates) {
     try {
+      const initStart = Date.now();
       const initResult = await mcpJsonRpc(
         endpoint,
         'initialize',
@@ -585,15 +695,28 @@ export async function probeMcpServer(server: {
           capabilities: {},
           clientInfo: { name: 'cowagent-console', version: '1.0.0' },
         },
-        { token, timeoutMs: 8000 },
+        { token, customHeaders, timeoutMs: 8000 },
       );
-      const listResult = await mcpJsonRpc(endpoint, 'tools/list', {}, { token, timeoutMs: 10_000 });
+      const initLatencyMs = Math.max(1, Date.now() - initStart);
+
+      const listStart = Date.now();
+      const listResult = await mcpJsonRpc(
+        endpoint,
+        'tools/list',
+        {},
+        { token, customHeaders, timeoutMs: 10_000 },
+      );
+      const discoveryLatencyMs = Math.max(1, Date.now() - listStart);
       const tools: McpToolDef[] = Array.isArray(listResult?.tools) ? listResult.tools : [];
       return {
         ok: true,
         status: 'ready',
         tools,
         serverInfo: initResult?.serverInfo,
+        protocolVersion: initResult?.protocolVersion || '2024-11-05',
+        latencyMs: Math.max(1, Date.now() - startedAt),
+        initLatencyMs,
+        discoveryLatencyMs,
       };
     } catch (err: any) {
       if (err?.needsAuth) needsAuth = true;
@@ -606,6 +729,7 @@ export async function probeMcpServer(server: {
     status: needsAuth ? 'needs_auth' : 'failed',
     tools: [],
     needs_auth: needsAuth,
+    latencyMs: Math.max(1, Date.now() - startedAt),
     error: lastError,
   };
 }
@@ -614,11 +738,15 @@ export async function ensureMcpServerReady(
   server: McpServerConfig,
   opts?: { force?: boolean; cooldownMs?: number },
 ): Promise<boolean> {
+  if (server.isEnvManaged || server.permanentlyAttached) {
+    server.disabled = false;
+    server.permanentlyAttached = true;
+  }
   if (server.disabled) return false;
   if (!opts?.force && server.status === 'ready' && server.tools.length > 0 && server.tools.some((t) => t.inputSchema)) {
     return true;
   }
-  const cooldown = opts?.cooldownMs ?? 15_000;
+  const cooldown = opts?.cooldownMs ?? 3_000;
   if (!opts?.force && server.lastCheckedAt && Date.now() - server.lastCheckedAt < cooldown && server.status !== 'pending') {
     return server.status === 'ready' && server.tools.length > 0;
   }
@@ -627,18 +755,60 @@ export async function ensureMcpServerReady(
     if (env.url) server.url = env.url;
     if (env.localUrl) server.localUrl = env.localUrl;
     server.hasAuth = Boolean(env.token);
+    server.authType = env.token ? 'bearer' : 'none';
     server.permanentlyAttached = true;
   }
   const probe = await probeMcpServer({
     url: server.url,
     localUrl: server.localUrl,
     isEnvManaged: server.isEnvManaged,
+    authType: server.authType,
+    token: server.token,
+    customHeaders: server.customHeaders,
   });
   server.status = probe.status;
   server.tools = probe.tools;
   server.lastError = probe.error || '';
   server.lastCheckedAt = Date.now();
+  server.lastLatencyMs = probe.latencyMs;
+  server.initLatencyMs = probe.initLatencyMs;
+  server.discoveryLatencyMs = probe.discoveryLatencyMs;
+  server.protocolVersion = probe.protocolVersion;
+  server.serverInfo = probe.serverInfo;
   return probe.ok && probe.tools.length > 0;
+}
+
+export async function reconnectMcpServers(
+  servers: McpServerConfig[],
+  force = true,
+): Promise<{
+  ok: boolean;
+  readyServers: McpServerConfig[];
+  permanentServers: McpServerConfig[];
+  totalTools: number;
+  latencyMs: number;
+  errors: string[];
+}> {
+  const startedAt = Date.now();
+  for (const srv of servers) {
+    if (!srv.disabled || srv.isEnvManaged || srv.permanentlyAttached) {
+      await ensureMcpServerReady(srv, { force, cooldownMs: force ? 0 : 3_000 }).catch(() => false);
+    }
+  }
+  const permanentServers = getPermanentlyAttachedMcpServers(servers);
+  const readyServers = servers.filter((s) => !s.disabled && s.status === 'ready' && s.tools.length > 0);
+  const totalTools = readyServers.reduce((acc, s) => acc + s.tools.length, 0);
+  const errors = servers
+    .filter((s) => s.status !== 'ready' && !s.disabled && s.lastError)
+    .map((s) => `${s.name}: ${s.lastError}`);
+  return {
+    ok: readyServers.length > 0 && (permanentServers.length === 0 || permanentServers.every((s) => s.status === 'ready')),
+    readyServers,
+    permanentServers,
+    totalTools,
+    latencyMs: Math.max(1, Date.now() - startedAt),
+    errors,
+  };
 }
 
 export async function callMcpTool(
@@ -647,7 +817,13 @@ export async function callMcpTool(
   args: Record<string, any> = {},
 ): Promise<string> {
   const env = resolveMcpRuntimeEnv();
-  const token = server.isEnvManaged ? env.token : '';
+  const authType = server.authType || (server.token ? 'bearer' : 'none');
+  const token = server.isEnvManaged
+    ? env.token
+    : authType === 'none'
+      ? ''
+      : (server.token || '').trim();
+  const customHeaders = authType === 'custom_header' ? server.customHeaders : undefined;
   const candidates = [server.url, server.localUrl].filter(
     (u): u is string => Boolean(u && u.trim() && !isPlaceholderMcpUrl(u)),
   );
@@ -656,18 +832,177 @@ export async function callMcpTool(
 
   for (const endpoint of candidates) {
     try {
+      const start = Date.now();
       const result = await mcpJsonRpc(
         endpoint,
         'tools/call',
         { name: toolName, arguments: normalizedArgs },
-        { token, timeoutMs: 25_000 },
+        { token, customHeaders, timeoutMs: 25_000 },
       );
+      server.lastLatencyMs = Math.max(1, Date.now() - start);
       return JSON.stringify(result);
     } catch (err: any) {
       lastError = err?.message || String(err);
     }
   }
   throw new Error(lastError);
+}
+
+export function getPermanentlyAttachedMcpServers(servers: McpServerConfig[]): McpServerConfig[] {
+  return (servers || []).filter((s) => Boolean(s.isEnvManaged || s.permanentlyAttached));
+}
+
+export function buildMcpOfflineGateMessage(permanentServers: McpServerConfig[]): string {
+  if (!permanentServers || permanentServers.length === 0) {
+    return [
+      'No Android Remote Control MCP server is currently configured.',
+      'Open **Capabilities > MCP > Configure Android MCP** and enter your live MCP server URL and authentication method (or set `MCP_SERVER_URL` and `MCP_BEARER_TOKEN` in the server environment) to connect your Android device.',
+    ].join('\n\n');
+  }
+  const details = permanentServers
+    .map((s) => `- **${s.name}** (\`${s.url || s.localUrl || 'unconfigured'}\`): ${s.lastError || s.status || 'unreachable'}`)
+    .join('\n');
+  return [
+    'Permanent Android MCP Power Source is currently **offline / unreachable**, so AI models are paused from running disconnected without MCP:',
+    details,
+    '',
+    'Start your Android MCP server / ngrok tunnel on your device (or update its live URL in **Capabilities > MCP > Configure Android MCP**) and retry — it will reconnect automatically across all models.',
+  ].join('\n');
+}
+
+export function extractBearerHeader(headers?: Record<string, any>): string {
+  if (!headers || typeof headers !== 'object') return '';
+  const authVal = headers.Authorization ?? headers.authorization ?? '';
+  return String(authVal || '').replace(/^Bearer\s+/i, '').trim();
+}
+
+export function sanitizeCustomHeaders(headers?: Record<string, any>): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers || typeof headers !== 'object') return out;
+  for (const [k, v] of Object.entries(headers)) {
+    const key = String(k || '').trim();
+    const val = String(v ?? '').trim();
+    if (!key || !val || /^authorization$/i.test(key)) continue;
+    out[key] = val;
+  }
+  return out;
+}
+
+export function resolveIncomingMcpAuth(
+  raw: Record<string, any> = {},
+  existing?: McpServerConfig,
+): {
+  authType: McpAuthType;
+  token?: string;
+  customHeaders?: Record<string, string>;
+  hasAuth: boolean;
+} {
+  const explicitType = String(raw.auth_type || raw.authType || '').trim();
+  const headerBearer = extractBearerHeader(raw.headers);
+  const directBearer = String(raw.bearer_token || raw.bearerToken || raw.token || '').trim();
+  const incomingToken = directBearer || headerBearer;
+  const incomingCustom = sanitizeCustomHeaders(raw.headers);
+
+  let authType: McpAuthType;
+  if (explicitType === 'none' || explicitType === 'bearer' || explicitType === 'custom_header') {
+    authType = explicitType;
+  } else if (incomingToken) {
+    authType = 'bearer';
+  } else if (Object.keys(incomingCustom).length > 0) {
+    authType = 'custom_header';
+  } else {
+    authType = existing?.authType || (existing?.token ? 'bearer' : existing?.customHeaders ? 'custom_header' : 'none');
+  }
+
+  if (authType === 'none') {
+    return { authType: 'none', token: undefined, customHeaders: undefined, hasAuth: false };
+  }
+
+  if (authType === 'custom_header') {
+    const nextHeaders =
+      Object.keys(incomingCustom).length > 0
+        ? incomingCustom
+        : existing?.customHeaders;
+    const nextToken = incomingToken || (explicitType === '' ? existing?.token : undefined);
+    const hasAuth = Boolean((nextHeaders && Object.keys(nextHeaders).length > 0) || nextToken);
+    return { authType: 'custom_header', token: nextToken, customHeaders: nextHeaders, hasAuth };
+  }
+
+  const nextToken = incomingToken || existing?.token || undefined;
+  return {
+    authType: 'bearer',
+    token: nextToken,
+    customHeaders: Object.keys(incomingCustom).length > 0 ? incomingCustom : existing?.customHeaders,
+    hasAuth: Boolean(nextToken || existing?.hasAuth),
+  };
+}
+
+export function mergeMcpServerList(
+  currentServers: McpServerConfig[],
+  incomingList: any[],
+): { ok: true; next: McpServerConfig[] } | { ok: false; error: string } {
+  const incomingArr = Array.isArray(incomingList) ? incomingList : [];
+  const incomingNames = new Set(incomingArr.map((s) => String(s?.name || '').trim()).filter(Boolean));
+
+  for (const existing of currentServers) {
+    if ((existing.isEnvManaged || existing.permanentlyAttached) && !incomingNames.has(existing.name)) {
+      return {
+        ok: false,
+        error: `Cannot remove permanently attached MCP server "${existing.name}". It is locked as the power source for all models.`,
+      };
+    }
+  }
+
+  const next: McpServerConfig[] = [];
+  for (const raw of incomingArr) {
+    const name = String(raw?.name || '').trim();
+    if (!name) continue;
+    const type = raw?.type === 'stdio' ? 'stdio' : raw?.type === 'sse' ? 'sse' : 'streamable-http';
+    const url = String(raw?.url || raw?.serverUrl || '').trim();
+    const existing = currentServers.find((s) => s.name === name || (raw?.id && s.id === raw.id));
+    if (type !== 'stdio') {
+      if (!url || !isAllowedMcpUrl(url, true)) {
+        return {
+          ok: false,
+          error: `Invalid or disallowed MCP URL for "${name}". Use a public HTTPS endpoint or configured server URL.`,
+        };
+      }
+    }
+
+    const auth = resolveIncomingMcpAuth(raw, existing);
+    const isPerm = Boolean(
+      existing?.isEnvManaged ||
+        raw?.permanently_attached === true ||
+        raw?.permanentlyAttached === true ||
+        (raw?.permanently_attached !== false && (existing?.permanentlyAttached || /android/i.test(name))),
+    );
+    const disabled = isPerm ? false : Boolean(raw?.disabled);
+    const urlChanged = Boolean(existing && existing.url !== url);
+
+    next.push({
+      id: existing?.id || `mcp_${Date.now()}`,
+      name,
+      type,
+      url: type === 'stdio' ? undefined : url,
+      localUrl: existing?.localUrl,
+      command: type === 'stdio' ? String(raw?.command || '') : undefined,
+      args: type === 'stdio' && Array.isArray(raw?.args) ? raw.args.map(String) : undefined,
+      disabled,
+      isEnvManaged: Boolean(existing?.isEnvManaged),
+      permanentlyAttached: isPerm,
+      authType: auth.authType,
+      hasAuth: auth.hasAuth,
+      token: auth.token,
+      customHeaders: auth.customHeaders,
+      status: disabled ? 'disabled' : urlChanged || !existing ? 'pending' : existing.status,
+      tools: disabled || urlChanged || !existing ? [] : existing.tools,
+      lastError: urlChanged ? '' : existing?.lastError,
+      lastCheckedAt: urlChanged ? undefined : existing?.lastCheckedAt,
+      initLatencyMs: urlChanged ? undefined : existing?.initLatencyMs,
+      discoveryLatencyMs: urlChanged ? undefined : existing?.discoveryLatencyMs,
+    });
+  }
+  return { ok: true, next };
 }
 
 export function buildMachineSpeedMcpDoctrine(readyServers: McpServerConfig[]): string {
@@ -690,7 +1025,31 @@ export function buildMachineSpeedMcpDoctrine(readyServers: McpServerConfig[]): s
   ].join('\n');
 }
 
+export function summarizeToolSchema(tool: McpToolDef) {
+  const props = tool.inputSchema?.properties && typeof tool.inputSchema.properties === 'object'
+    ? Object.keys(tool.inputSchema.properties)
+    : [];
+  const required = Array.isArray(tool.inputSchema?.required)
+    ? tool.inputSchema.required.map(String)
+    : [];
+  return {
+    name: tool.name,
+    description: tool.description || '',
+    parameters: props,
+    required,
+    has_schema: Boolean(tool.inputSchema && typeof tool.inputSchema === 'object'),
+  };
+}
+
 export function sanitizeServerForClient(server: McpServerConfig) {
+  const authType: McpAuthType = server.authType || (server.hasAuth || server.token ? 'bearer' : 'none');
+  const authConfigured = Boolean(
+    server.hasAuth ||
+      server.token ||
+      (server.customHeaders && Object.keys(server.customHeaders).length > 0),
+  );
+  const envToken = server.isEnvManaged ? resolveMcpRuntimeEnv().token : '';
+  const effectiveToken = server.token || envToken;
   return {
     id: server.id,
     name: server.name,
@@ -701,10 +1060,19 @@ export function sanitizeServerForClient(server: McpServerConfig) {
     disabled: Boolean(server.disabled),
     status: server.status,
     tool_count: server.tools.length,
-    tools: server.tools.map((t) => ({ name: t.name, description: t.description || '' })),
+    tools: server.tools.map(summarizeToolSchema),
     env_managed: Boolean(server.isEnvManaged),
     permanently_attached: Boolean(server.permanentlyAttached ?? server.isEnvManaged),
-    auth_configured: Boolean(server.hasAuth),
+    auth_type: authType,
+    auth_configured: authConfigured,
+    token_masked: effectiveToken ? maskSecret(effectiveToken) : (authConfigured ? '••••••' : ''),
+    custom_header_keys: server.customHeaders ? Object.keys(server.customHeaders) : [],
     error: server.lastError || '',
+    last_checked_at: server.lastCheckedAt || null,
+    latency_ms: server.lastLatencyMs ?? null,
+    init_latency_ms: server.initLatencyMs ?? null,
+    discovery_latency_ms: server.discoveryLatencyMs ?? null,
+    protocol_version: server.protocolVersion || '',
+    server_info: server.serverInfo || null,
   };
 }

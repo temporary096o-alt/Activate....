@@ -1,0 +1,31 @@
+#!/bin/sh
+# CowAgent Companion Gradle Wrapper launcher (POSIX).
+# If gradle/wrapper/gradle-wrapper.jar is absent (container has no Java/Gradle),
+# run `gradle wrapper --gradle-version 8.7` once or open in Android Studio.
+set -eu
+APP_HOME="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+CLASSPATH="$APP_HOME/gradle/wrapper/gradle-wrapper.jar"
+
+if [ ! -f "$CLASSPATH" ]; then
+    echo "gradle/wrapper/gradle-wrapper.jar is missing."
+    echo "Open android-companion/ in Android Studio (it generates the wrapper automatically),"
+    echo "or run: gradle wrapper --gradle-version 8.7"
+    if command -v gradle >/dev/null 2>&1; then
+        echo "Detected local gradle — invoking directly..."
+        exec gradle -p "$APP_HOME" "$@"
+    fi
+    exit 1
+fi
+
+if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    JAVACMD="$JAVA_HOME/bin/java"
+else
+    JAVACMD="$(command -v java || true)"
+fi
+
+if [ -z "$JAVACMD" ]; then
+    echo "ERROR: JDK 17 is required. Install JDK 17 and set JAVA_HOME."
+    exit 1
+fi
+
+exec "$JAVACMD" -Xmx2048m -classpath "$CLASSPATH" org.gradle.wrapper.GradleWrapperMain "$@"

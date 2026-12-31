@@ -943,7 +943,11 @@ function renderBoardDetailHead(task) {
     ];
     boardDetailEl('sub').innerHTML = sub.join('<span class="sep">·</span>');
     const active = ['queued', 'running', 'waiting', 'stopping'].includes(task.status);
+    const canPause = task.status === 'running';
+    const canResume = task.status === 'waiting' && !task.awaiting_approval;
     boardDetailEl('actions').classList.remove('hidden');
+    if (boardDetailEl('pause')) boardDetailEl('pause').classList.toggle('hidden', !canPause);
+    if (boardDetailEl('resume')) boardDetailEl('resume').classList.toggle('hidden', !canResume);
     boardDetailEl('cancel').classList.toggle('hidden', !active || task.status === 'stopping');
     boardDetailEl('retry').classList.toggle('hidden', active);
 }
@@ -977,7 +981,24 @@ function renderBoardDetailPost(task) {
     } else if (task.status === 'waiting' && !boardTaskStopped(task)) {
         foot = `<button type="button" class="td-desc-jump is-wait" data-jump="pending"><i class="fas fa-hand"></i><span>${escapeHtml(t('task_wait_jump'))}</span><i class="fas fa-arrow-down"></i></button>`;
     }
-    const key = `${task.id}:${task.prompt || ''}:${foot}`;
+    const plan = Array.isArray(task.plan) ? task.plan : [];
+    const stepIdx = Number(task.current_step || 0);
+    const planHtml = plan.length ? `
+        <section class="td-desc mt-3">
+            <div class="td-desc-head">
+                <span class="td-desc-title">Execution Plan</span>
+                <span class="td-desc-meta">${Math.min(stepIdx + 1, plan.length)} / ${plan.length}</span>
+            </div>
+            <ol class="space-y-1 text-xs text-slate-600 dark:text-slate-300 list-decimal list-inside">
+                ${plan.map((st, idx) => {
+                    const done = task.status === 'done' || idx < stepIdx;
+                    const cur = task.status === 'running' && idx === stepIdx;
+                    const cls = done ? 'text-emerald-600 dark:text-emerald-400 line-through opacity-75' : (cur ? 'font-semibold text-primary-600 dark:text-primary-400' : '');
+                    return `<li class="${cls}">${escapeHtml(String(st))}</li>`;
+                }).join('')}
+            </ol>
+        </section>` : '';
+    const key = `${task.id}:${task.prompt || ''}:${foot}:${stepIdx}:${task.status}`;
     if (post.dataset.key === key) return;
     post.dataset.key = key;
     const meta = [boardDescOrigin(task), new Date(task.created_at * 1000).toLocaleString()];
@@ -991,6 +1012,7 @@ function renderBoardDetailPost(task) {
             <button type="button" class="td-desc-more hidden"><span>${escapeHtml(t('task_desc_more'))}</span><i class="fas fa-chevron-down"></i></button>
             ${foot ? `<div class="td-desc-foot">${foot}</div>` : ''}
         </section>
+        ${planHtml}
         <div class="td-section-title">${escapeHtml(t('task_activity'))}</div>`;
     applyHighlighting(post);
     const body = post.querySelector('.td-desc-body');
@@ -1027,6 +1049,15 @@ function renderBoardDetailSide(task) {
     ];
     if (task.started_at) {
         rows.push([t('board_meta_duration'), escapeHtml(boardDuration(task.started_at, ['running', 'stopping'].includes(task.status) ? 0 : (task.finished_at || task.updated_at)))]);
+    }
+    if (typeof task.mcp_calls_count === 'number' && task.mcp_calls_count > 0) {
+        rows.push(['MCP Tool Calls', `<span class="font-mono">${task.mcp_calls_count}</span>`]);
+    }
+    if (task.last_mcp_error) {
+        rows.push(['Last MCP Error', `<span class="text-red-500 text-xs break-words">${escapeHtml(task.last_mcp_error)}</span>`]);
+    }
+    if (Array.isArray(task.checkpoints) && task.checkpoints.length) {
+        rows.push(['Saved Checkpoints', `<span class="font-mono">${task.checkpoints.length}</span>`]);
     }
     if (task.run_count > 1) rows.push([t('board_meta_rounds'), String(task.run_count)]);
     if (task.parent) rows.push([t('board_meta_parent'), boardTaskRef(task.parent)]);
@@ -1263,6 +1294,8 @@ function autoGrowBoardDetailInput() {
 (function wireTaskDetail() {
     const cancel = boardDetailEl('cancel');
     if (!cancel) return;
+    if (boardDetailEl('pause')) boardDetailEl('pause').addEventListener('click', () => boardTaskAction('pause'));
+    if (boardDetailEl('resume')) boardDetailEl('resume').addEventListener('click', () => boardTaskAction('resume'));
     cancel.addEventListener('click', () => boardTaskAction('cancel'));
     boardDetailEl('retry').addEventListener('click', () => boardTaskAction('retry'));
     boardDetailEl('delete').addEventListener('click', () => boardTaskAction('delete'));

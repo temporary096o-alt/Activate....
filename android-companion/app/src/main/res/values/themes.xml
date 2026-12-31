@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.CowAgentCompanion" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/ca_accent</item>
+        <item name="colorOnPrimary">@color/ca_bg</item>
+        <item name="colorSecondary">@color/ca_blue</item>
+        <item name="android:windowBackground">@color/ca_bg</item>
+        <item name="android:statusBarColor">@color/ca_bg</item>
+        <item name="android:navigationBarColor">@color/ca_bg</item>
+    </style>
+</resources>

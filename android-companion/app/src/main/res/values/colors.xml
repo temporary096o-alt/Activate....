@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ca_bg">#0E1117</color>
+    <color name="ca_surface">#161B22</color>
+    <color name="ca_surface_elevated">#1F2630</color>
+    <color name="ca_border">#2D3643</color>
+    <color name="ca_accent">#22C55E</color>
+    <color name="ca_accent_soft">#163523</color>
+    <color name="ca_text_primary">#F3F6FA</color>
+    <color name="ca_text_secondary">#9AA6B5</color>
+    <color name="ca_danger">#EF4444</color>
+    <color name="ca_warn">#F59E0B</color>
+    <color name="ca_blue">#38BDF8</color>
+</resources>

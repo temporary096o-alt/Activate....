@@ -58,6 +58,7 @@ function bindSkillsConfigUi() {
     on('mcp-editor-cancel', 'click', closeMcpEditor);
     on('mcp-editor-test', 'click', testMcpEditor);
     on('mcp-editor-save', 'click', saveMcpEditor);
+    on('mcp-field-auth-type', 'change', syncMcpAuthFields);
     on('mcp-advanced-toggle', 'click', () => setMcpAdvancedOpen(
         document.getElementById('mcp-advanced-fields').classList.contains('hidden')));
     on('mcp-editor-overlay', 'click', (e) => { if (e.target.id === 'mcp-editor-overlay') closeMcpEditor(); });
@@ -424,12 +425,183 @@ function loadMcpSection() {
             badge.textContent = mcpServersCache.length;
             badge.classList.toggle('hidden', mcpServersCache.length === 0);
         }
+        updateMcpDiagnosticsSummary(mcpServersCache);
         emptyEl?.classList.toggle('hidden', mcpServersCache.length > 0);
         listEl.innerHTML = '';
         mcpServersCache.forEach(server => listEl.appendChild(renderMcpCard(server)));
         listEl.classList.toggle('hidden', mcpServersCache.length === 0);
         scheduleMcpStatusPoll();
     }).catch(() => showError(t('mcp_load_failed')));
+}
+
+function updateMcpDiagnosticsSummary(servers) {
+    const pill = document.getElementById('mcp-health-pill');
+    const sub = document.getElementById('mcp-health-sub');
+    if (!pill || !sub) return;
+    const enabled = (servers || []).filter(s => s.status !== 'disabled');
+    const ready = enabled.filter(s => s.status === 'ready');
+    const toolsCount = ready.reduce((sum, s) => sum + Number(s.tool_count || (s.tools || []).length || 0), 0);
+    if (!enabled.length) {
+        pill.className = 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 dark:bg-white/10 text-slate-500 dark:text-slate-300';
+        pill.textContent = 'No active servers';
+        sub.textContent = 'Add or enable an MCP server to inspect handshake, schemas, and model compatibility.';
+    } else if (ready.length === enabled.length) {
+        pill.className = 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300';
+        pill.textContent = `${ready.length}/${enabled.length} Ready · ${toolsCount} tools`;
+        const lat = ready.map(s => s.latency_ms).filter(n => typeof n === 'number');
+        sub.textContent = lat.length ? `Connected (${Math.max(...lat)}ms max handshake). Ready for real diagnostics.` : 'Connected and ready for diagnostics.';
+    } else {
+        pill.className = 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300';
+        pill.textContent = `${ready.length}/${enabled.length} Ready`;
+        const err = enabled.find(s => s.error)?.error;
+        sub.textContent = err ? `Last MCP error: ${err}` : 'One or more MCP servers are offline or failing handshake.';
+    }
+}
+
+async function triggerMcpReconnect() {
+    const btn = document.getElementById('mcp-reconnect-btn');
+    if (btn) btn.disabled = true;
+    try {
+        const res = await postJson('/api/mcp/reconnect', { force: true });
+        if (Array.isArray(res.servers)) {
+            mcpServersCache = res.servers;
+            updateMcpDiagnosticsSummary(mcpServersCache);
+            const listEl = document.getElementById('mcp-list');
+            const emptyEl = document.getElementById('mcp-empty');
+            if (listEl) {
+                listEl.innerHTML = '';
+                mcpServersCache.forEach(s => listEl.appendChild(renderMcpCard(s)));
+                listEl.classList.toggle('hidden', mcpServersCache.length === 0);
+            }
+            emptyEl?.classList.toggle('hidden', mcpServersCache.length > 0);
+        } else {
+            loadMcpSection();
+        }
+        _wsToast(res.ok ? 'MCP reconnected.' : 'MCP reconnect finished (offline or unreachable).');
+    } catch (err) {
+        _wsToast(err.message || 'MCP reconnect failed');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function runMcpSuiteDiagnostics() {
+    const btn = document.getElementById('mcp-diag-btn');
+    const out = document.getElementById('mcp-diagnostics-output');
+    const checkScreenshot = Boolean(document.getElementById('mcp-diag-screenshot')?.checked);
+    const runTypingTest = Boolean(document.getElementById('mcp-diag-typing')?.checked);
+    if (btn) btn.disabled = true;
+    if (out) {
+        out.classList.remove('hidden');
+        out.innerHTML = '<div class="text-xs text-slate-500"><i class="fas fa-spinner fa-spin mr-1.5"></i>Running real MCP init, tool discovery, schema audit, screen read, and Android diagnostics...</div>';
+    }
+    try {
+        const raw = await postJson('/api/mcp/diagnostics', {
+            check_screenshot: checkScreenshot,
+            run_typing_test: runTypingTest,
+        });
+        const data = raw.report || raw || {};
+        const steps = Array.isArray(data.checks) ? data.checks : [];
+        const overallBadge = data.ok
+            ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">PASS</span>'
+            : '<span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300">FAIL</span>';
+        const rows = steps.map(st => `
+            <div class="flex items-start justify-between gap-3 py-1.5 border-b border-slate-100 dark:border-white/5 last:border-0 text-xs">
+                <div class="min-w-0">
+                    <span class="font-medium text-slate-700 dark:text-slate-200">${escapeHtml(st.step || st.name || '')}</span>
+                    <p class="text-[11px] text-slate-500 dark:text-slate-400 break-words">${escapeHtml(st.detail || '')}</p>
+                </div>
+                <div class="flex items-center gap-2 flex-shrink-0">
+                    ${typeof st.latency_ms === 'number' ? `<span class="text-[11px] font-mono text-slate-400">${st.latency_ms}ms</span>` : ''}
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold ${st.ok ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300' : 'bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300'}">${st.ok ? 'PASS' : 'FAIL'}</span>
+                </div>
+            </div>`).join('');
+        const timingParts = [];
+        if (typeof data.init_latency_ms === 'number') timingParts.push(`Init ${data.init_latency_ms}ms`);
+        if (typeof data.discovery_latency_ms === 'number') timingParts.push(`Discover ${data.discovery_latency_ms}ms`);
+        if (typeof data.total_latency_ms === 'number') timingParts.push(`Total ${data.total_latency_ms}ms`);
+        if (out) {
+            out.innerHTML = `
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-xs font-semibold text-slate-700 dark:text-slate-200">MCP Suite Result (${data.tool_count || 0} tools · ${data.valid_schema_count || 0} valid schemas${timingParts.length ? ` · ${timingParts.join(' · ')}` : ''})</span>
+                    ${overallBadge}
+                </div>
+                <div class="rounded-lg bg-slate-50 dark:bg-white/[0.03] px-3 py-1.5">${rows || '<p class="text-xs text-slate-400 py-1">No steps returned.</p>'}</div>
+                ${data.probe_output_preview ? `<pre class="mt-2 p-2 rounded bg-slate-100 dark:bg-white/5 text-[11px] font-mono text-slate-600 dark:text-slate-300 max-h-28 overflow-y-auto whitespace-pre-wrap">${escapeHtml(data.probe_output_preview)}</pre>` : ''}`;
+        }
+        if (Array.isArray(raw.servers)) {
+            mcpServersCache = raw.servers;
+            updateMcpDiagnosticsSummary(mcpServersCache);
+            const listEl = document.getElementById('mcp-list');
+            const emptyEl = document.getElementById('mcp-empty');
+            if (listEl) {
+                listEl.innerHTML = '';
+                mcpServersCache.forEach(s => listEl.appendChild(renderMcpCard(s)));
+                listEl.classList.toggle('hidden', mcpServersCache.length === 0);
+            }
+            emptyEl?.classList.toggle('hidden', mcpServersCache.length > 0);
+        }
+    } catch (err) {
+        if (out) out.innerHTML = `<p class="text-xs text-red-500">${escapeHtml(err.message || 'Diagnostics request failed')}</p>`;
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function runAllModelsMcpDiagnostics() {
+    const btn = document.getElementById('mcp-models-diag-btn');
+    const out = document.getElementById('mcp-diagnostics-output');
+    if (btn) btn.disabled = true;
+    if (out) {
+        out.classList.remove('hidden');
+        out.innerHTML = '<div class="text-xs text-slate-500"><i class="fas fa-spinner fa-spin mr-1.5"></i>Running real end-to-end model + MCP screen inspection and harmless check across configured Gemini models...</div>';
+    }
+    try {
+        const raw = await postJson('/api/mcp/diagnostics/models', {});
+        const data = raw.report || raw || {};
+        const results = Array.isArray(data.results) ? data.results : [];
+        const rows = results.map(r => {
+            const toolsArr = Array.isArray(r.tools_executed) ? r.tools_executed : [];
+            const toolText = toolsArr.length ? toolsArr.join(', ') : '0';
+            const latText = typeof r.mcp_latency_ms === 'number' && r.mcp_latency_ms > 0
+                ? `${r.latency_ms}ms (MCP ${r.mcp_latency_ms}ms)`
+                : `${r.latency_ms}ms`;
+            return `
+            <tr class="border-b border-slate-100 dark:border-white/5 last:border-0 text-xs">
+                <td class="py-1.5 pr-2 font-mono text-[11px] text-slate-700 dark:text-slate-200">${escapeHtml(r.model_id || r.model || '')}</td>
+                <td class="py-1.5 px-2">${r.screen_inspected ? '<span class="text-emerald-600">Yes</span>' : '<span class="text-slate-400">No</span>'}</td>
+                <td class="py-1.5 px-2">${r.harmless_action_ok ? '<span class="text-emerald-600">Yes</span>' : '<span class="text-slate-400">No</span>'}</td>
+                <td class="py-1.5 px-2 font-mono text-[11px]">${escapeHtml(toolText)}${r.used_structured_fallback ? ' <span class="text-[10px] text-amber-500">(adapter)</span>' : ''}</td>
+                <td class="py-1.5 px-2 font-mono text-slate-400 whitespace-nowrap">${escapeHtml(latText)}</td>
+                <td class="py-1.5 pl-2">
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold ${r.ok ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300' : 'bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300'}">${r.ok ? 'PASS' : 'FAIL'}</span>
+                    ${r.error ? `<div class="text-[11px] text-red-500 mt-0.5 break-words">${escapeHtml(r.error)}</div>` : ''}
+                </td>
+            </tr>`;
+        }).join('');
+        if (out) {
+            out.innerHTML = `
+                <div class="flex items-center justify-between">
+                    <span class="text-xs font-semibold text-slate-700 dark:text-slate-200">Multi-Model MCP Matrix (${data.passed_count || 0}/${data.tested_count || 0} passed)</span>
+                    <span class="text-[11px] text-slate-400">${data.mcp_connected ? 'Live MCP connected' : 'MCP offline'}</span>
+                </div>
+                ${data.error ? `<p class="text-[11px] text-red-500">${escapeHtml(data.error)}</p>` : ''}
+                <div class="overflow-x-auto rounded-lg bg-slate-50 dark:bg-white/[0.03] px-3 py-2">
+                    <table class="w-full text-left border-collapse">
+                        <thead>
+                            <tr class="text-[10px] uppercase tracking-wider text-slate-400 border-b border-slate-200 dark:border-white/10">
+                                <th class="py-1 pr-2">Model</th><th class="py-1 px-2">Screen</th><th class="py-1 px-2">Check</th><th class="py-1 px-2">Tools</th><th class="py-1 px-2">Latency</th><th class="py-1 pl-2">Result</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rows || '<tr><td colspan="6" class="py-2 text-xs text-slate-400">No models tested.</td></tr>'}</tbody>
+                    </table>
+                </div>`;
+        }
+    } catch (err) {
+        if (out) out.innerHTML = `<p class="text-xs text-red-500">${escapeHtml(err.message || 'Multi-model diagnostics failed')}</p>`;
+    } finally {
+        if (btn) btn.disabled = false;
+    }
 }
 
 /** Saved servers start in the background, so keep refreshing while any is still loading. */
@@ -460,30 +632,50 @@ function renderMcpCard(server) {
         ? [server.command, ...(server.args || [])].filter(Boolean).join(' ')
         : (server.url || '');
     const disabled = server.status === 'disabled';
+    const isPermanent = Boolean(server.permanently_attached || server.env_managed);
+    const permanentBadge = isPermanent
+        ? '<span class="flex-shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"><i class="fas fa-bolt text-[9px] mr-1"></i>Permanent</span>'
+        : '';
+    const deleteBtn = isPermanent
+        ? ''
+        : `<button type="button" data-mcp-delete title="${escapeHtml(t('mcp_delete'))}"
+                        class="flex-shrink-0 p-1 -my-1 rounded text-slate-300 dark:text-slate-600 hover:text-red-500 dark:hover:text-red-400 transition-colors">
+                    <i class="fas fa-trash text-[10px]"></i>
+                </button>`;
+    const tools = Array.isArray(server.tools) ? server.tools : [];
+    const schemaHtml = tools.length
+        ? `<div class="mt-2 flex flex-wrap gap-1">${tools.slice(0, 8).map(tl => {
+            const req = Array.isArray(tl.required) && tl.required.length ? ` (${tl.required.join(', ')})` : '';
+            return `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/5 text-[10px] font-mono text-slate-600 dark:text-slate-300" title="${escapeHtml(tl.description || '')}">${escapeHtml(tl.name + req)}</span>`;
+        }).join('')}${tools.length > 8 ? `<span class="text-[10px] text-slate-400">+${tools.length - 8} more</span>` : ''}</div>`
+        : '';
     card.innerHTML = `
         <div class="w-9 h-9 rounded-lg bg-amber-50 dark:bg-amber-900/20 flex items-center justify-center flex-shrink-0">
             <i class="fas fa-plug ${disabled ? 'text-slate-300 dark:text-slate-600' : 'text-amber-500'} text-sm"></i>
         </div>
         <div class="flex-1 min-w-0">
-            <div class="flex items-center gap-2 mb-1">
+            <div class="flex flex-wrap items-center gap-2 mb-1">
                 <span class="font-medium text-sm text-slate-700 dark:text-slate-200 truncate font-mono">${escapeHtml(server.name)}</span>
                 <span class="flex-shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-500 dark:bg-white/10 dark:text-slate-400">${escapeHtml(MCP_TRANSPORT_LABELS[type] || type)}</span>
+                ${permanentBadge}
+                ${renderMcpAuthBadge(server)}
                 <span class="flex-shrink-0 px-1.5 py-0.5 rounded-full text-[10px] ${mcpStatusClass(server.status)}">${escapeHtml(mcpStatusLabel(server.status))}</span>
+                ${typeof server.latency_ms === 'number' ? `<span class="text-[10px] font-mono text-slate-400">${server.latency_ms}ms</span>` : ''}
                 <span class="flex-1"></span>
                 <button type="button" data-mcp-edit title="${escapeHtml(t('mcp_edit'))}"
                         class="flex-shrink-0 p-1 -my-1 rounded text-slate-300 dark:text-slate-600 hover:text-slate-500 dark:hover:text-slate-300 transition-colors">
                     <i class="fas fa-pen text-[10px]"></i>
                 </button>
-                <button type="button" data-mcp-delete title="${escapeHtml(t('mcp_delete'))}"
-                        class="flex-shrink-0 p-1 -my-1 rounded text-slate-300 dark:text-slate-600 hover:text-red-500 dark:hover:text-red-400 transition-colors">
-                    <i class="fas fa-trash text-[10px]"></i>
-                </button>
+                ${deleteBtn}
             </div>
             <p class="text-xs text-slate-400 dark:text-slate-500 truncate font-mono" title="${escapeHtml(summary)}">${escapeHtml(summary || '--')}</p>
+            ${server.error ? `<p class="text-[11px] text-red-500 mt-1 break-words">${escapeHtml(server.error)}</p>` : ''}
+            ${schemaHtml}
         </div>`;
     card.onclick = () => openMcpEditor(server);
     card.querySelector('[data-mcp-edit]').onclick = (e) => { e.stopPropagation(); openMcpEditor(server); };
-    card.querySelector('[data-mcp-delete]').onclick = (e) => { e.stopPropagation(); deleteMcpServer(server.name); };
+    const delEl = card.querySelector('[data-mcp-delete]');
+    if (delEl) delEl.onclick = (e) => { e.stopPropagation(); deleteMcpServer(server.name); };
     return card;
 }
 
@@ -499,12 +691,25 @@ function mcpEditorTransport() {
     return getDropdownValue(document.getElementById('mcp-field-type')) || 'stdio';
 }
 
+function renderMcpAuthBadge(server) {
+    if (!server.auth_configured) return '';
+    const label = server.auth_type === 'custom_header' ? 'Custom Auth' : `Bearer ${server.token_masked || '•••'}`;
+    return `<span class="flex-shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-100 text-slate-600 dark:bg-white/10 dark:text-slate-300" title="Encrypted server-side credentials"><i class="fas fa-lock text-[9px] mr-1"></i>${escapeHtml(label)}</span>`;
+}
+
+function syncMcpAuthFields() {
+    const authType = document.getElementById('mcp-field-auth-type')?.value || 'none';
+    document.getElementById('mcp-bearer-wrap')?.classList.toggle('hidden', authType !== 'bearer');
+    document.getElementById('mcp-headers-wrap')?.classList.toggle('hidden', authType !== 'custom_header');
+}
+
 function syncMcpEditorTransport() {
     setMcpSaveAnyway(false);
     const stdio = mcpEditorTransport() === 'stdio';
     document.getElementById('mcp-stdio-fields')?.classList.toggle('hidden', !stdio);
     document.getElementById('mcp-url-fields')?.classList.toggle('hidden', stdio);
     document.getElementById('mcp-scope-field')?.classList.toggle('hidden', stdio);
+    if (!stdio) syncMcpAuthFields();
 }
 
 function setMcpAdvancedOpen(open) {
@@ -536,18 +741,64 @@ function showMcpError(message) {
         </div>`);
 }
 
+function openQuickAndroidMcpEditor() {
+    const existing = mcpServersCache.find(s => /android/i.test(s.name || ''));
+    if (existing) {
+        openMcpEditor(existing);
+        return;
+    }
+    openMcpEditor({
+        name: 'android-remote-control',
+        type: 'streamable-http',
+        url: '',
+        auth_type: 'bearer',
+        permanently_attached: true,
+        disabled: false,
+    });
+    const nameEl = document.getElementById('mcp-field-name');
+    if (nameEl) nameEl.disabled = false;
+    setTimeout(() => document.getElementById('mcp-field-url')?.focus(), 40);
+}
+
 function fillMcpEditor(server) {
     const s = server || {};
     const nameEl = document.getElementById('mcp-field-name');
     nameEl.value = s.name || '';
-    nameEl.disabled = !!s.name;
-    const type = s.type || (s.url ? 'sse' : 'stdio');
+    nameEl.disabled = !!s.name && mcpServersCache.some(m => m.name === s.name);
+    const type = s.type || (s.url ? 'streamable-http' : 'stdio');
     initDropdown(document.getElementById('mcp-field-type'), mcpTransportOptions(), type, syncMcpEditorTransport);
     document.getElementById('mcp-field-command').value = s.command || '';
     document.getElementById('mcp-field-args').value = (s.args || []).join('\n');
     document.getElementById('mcp-field-env').value = objectToKv(s.env);
     document.getElementById('mcp-field-url').value = s.url || '';
+    const authType = s.auth_type || (s.auth_configured ? 'bearer' : 'none');
+    const authEl = document.getElementById('mcp-field-auth-type');
+    if (authEl) authEl.value = authType;
+    const bearerEl = document.getElementById('mcp-field-bearer');
+    if (bearerEl) bearerEl.value = '';
+    const bearerHint = document.getElementById('mcp-bearer-hint');
+    if (bearerHint) {
+        if (s.auth_configured && authType === 'bearer') {
+            bearerHint.textContent = `Saved encrypted token: ${s.token_masked || '••••••'}. Leave blank to keep it unchanged.`;
+            bearerHint.classList.remove('hidden');
+        } else {
+            bearerHint.classList.add('hidden');
+            bearerHint.textContent = '';
+        }
+    }
     document.getElementById('mcp-field-headers').value = objectToKv(s.headers);
+    const hdrHint = document.getElementById('mcp-headers-hint');
+    if (hdrHint) {
+        if (s.auth_configured && authType === 'custom_header' && Array.isArray(s.custom_header_keys) && s.custom_header_keys.length) {
+            hdrHint.textContent = `Saved encrypted header(s): ${s.custom_header_keys.join(', ')}. Leave blank to keep them unchanged.`;
+            hdrHint.classList.remove('hidden');
+        } else {
+            hdrHint.classList.add('hidden');
+            hdrHint.textContent = '';
+        }
+    }
+    const permEl = document.getElementById('mcp-field-permanent');
+    if (permEl) permEl.checked = Boolean(s.permanently_attached || s.env_managed || /android/i.test(s.name || ''));
     document.getElementById('mcp-field-scope').value = s.scope || '';
     document.getElementById('mcp-field-prefix').value = s.tool_name_prefix || '';
     document.getElementById('mcp-field-timeout').value = s.timeout || '';
@@ -575,8 +826,19 @@ function readMcpEditor() {
         if (Object.keys(env).length) cfg.env = env;
     } else {
         cfg.url = document.getElementById('mcp-field-url').value.trim();
-        const headers = kvToObject(document.getElementById('mcp-field-headers').value);
-        if (Object.keys(headers).length) cfg.headers = headers;
+        const authType = document.getElementById('mcp-field-auth-type')?.value || 'none';
+        cfg.auth_type = authType;
+        cfg.permanently_attached = Boolean(document.getElementById('mcp-field-permanent')?.checked);
+        if (authType === 'bearer') {
+            const bearerToken = document.getElementById('mcp-field-bearer')?.value.trim() || '';
+            if (bearerToken) {
+                cfg.bearer_token = bearerToken;
+                cfg.headers = { Authorization: `Bearer ${bearerToken}` };
+            }
+        } else if (authType === 'custom_header') {
+            const headers = kvToObject(document.getElementById('mcp-field-headers').value);
+            if (Object.keys(headers).length) cfg.headers = headers;
+        }
         const scope = document.getElementById('mcp-field-scope').value.trim();
         if (scope) cfg.scope = scope;
     }
@@ -700,13 +962,13 @@ function readMcpEditorServers() {
 }
 
 function openMcpEditor(server) {
-    mcpEditorOriginalName = server ? server.name : null;
+    mcpEditorOriginalName = server && mcpServersCache.some(m => m.name === server.name) ? server.name : null;
     showMcpTab('form');
     fillMcpEditor(server);
     document.getElementById('mcp-field-json').value = server ? mcpServersToJson([server]) : '';
     clearMcpResult();
     const title = document.getElementById('mcp-editor-title');
-    const key = server ? 'mcp_edit' : 'mcp_add_title';
+    const key = mcpEditorOriginalName ? 'mcp_edit' : 'mcp_add_title';
     title.dataset.i18n = key;
     title.textContent = t(key);
     document.getElementById('mcp-editor-overlay').classList.remove('hidden');

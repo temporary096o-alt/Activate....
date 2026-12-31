@@ -250,6 +250,7 @@ function startSSE(requestId, loadingEl, timestamp, replayItems, resume, owner = 
     let mainDone = false;
     let completedBotSeq = null;
     let cancelled = false;
+    let streamModel = '';
     // Set when a stop hands the conversation to the next message right away:
     // the rest of this stream still fills its own bubble, nothing else.
     let handedOff = false;
@@ -461,6 +462,10 @@ function startSSE(requestId, loadingEl, timestamp, replayItems, resume, owner = 
     // re-attach replay alike, so both paths produce identical UI.
     function processSSEItem(item) {
             if (item.type !== 'delta') flushDeltaRender();
+            if (item.type === 'stream_start') {
+                if (item.model) streamModel = String(item.model);
+                return;
+            }
             if (item.type === 'reasoning') {
                 ensureBotEl();
                 reasoningText += item.content;
@@ -610,6 +615,7 @@ function startSSE(requestId, loadingEl, timestamp, replayItems, resume, owner = 
                 scrollChatToBottom();
 
             } else if (item.type === 'model_fallback' && item.model) {
+                streamModel = String(item.model);
                 ensureBotEl();
                 const summary = t('model_fallback').replace('{model}', String(item.model));
                 const fallbackEl = document.createElement('div');
@@ -906,6 +912,22 @@ function startSSE(requestId, loadingEl, timestamp, replayItems, resume, owner = 
                     if (item.output_truncated) showOutputTruncation(targetBotEl);
                     if (item.error_detail) showErrorDetail(targetBotEl, item.error_detail);
                     attachMessageUsage(targetBotEl, item.usage);
+                    const actualModel = item.model || streamModel;
+                    if (actualModel) {
+                        const metaRow = targetBotEl.querySelector('.bot-message-meta');
+                        if (metaRow) {
+                            let badge = metaRow.querySelector('.msg-model-badge');
+                            if (!badge) {
+                                badge = document.createElement('span');
+                                badge.className = 'msg-model-badge text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/10 text-slate-500 dark:text-slate-400';
+                                badge.title = 'Actual model used';
+                                const timeEl = metaRow.firstElementChild;
+                                if (timeEl && timeEl.nextSibling) metaRow.insertBefore(badge, timeEl.nextSibling);
+                                else metaRow.appendChild(badge);
+                            }
+                            badge.textContent = actualModel;
+                        }
+                    }
                     if (item.bot_seq !== undefined && item.bot_seq !== null) {
                         targetBotEl.dataset.seq = item.bot_seq;
                     }
@@ -993,7 +1015,9 @@ function startSSE(requestId, loadingEl, timestamp, replayItems, resume, owner = 
                 if (unknown && !mainDone && !cancelled) {
                     if (isActive()) reloadHistoryView();
                 } else if (!cancelled && !unknown && ownsComposer()) {
-                    addBotMessage(t('error_send'), new Date());
+                    const errModel = item.model || streamModel;
+                    const errMsg = item.message ? String(item.message) : t('error_send');
+                    addBotMessage(errMsg, new Date(), null, errModel ? { model: errModel } : null);
                 }
                 if (ownsComposer()) resetSendBtnSendMode();
             }
@@ -1247,3 +1271,58 @@ function startPolling() {
     poll();
 }
 
+let _chatOrchTimer = null;
+function refreshChatOrchestratorBar() {
+    const bar = document.getElementById('chat-orchestrator-bar');
+    if (!bar) return;
+    fetch('/api/orchestrator/status')
+        .then(r => r.json())
+        .then(data => {
+            if (!data || data.status !== 'success') return;
+            const mcpEl = document.getElementById('chat-orch-mcp');
+            const modelEl = document.getElementById('chat-orch-model');
+            const reconBtn = document.getElementById('chat-orch-reconnect');
+            const mcp = data.mcp || {};
+            const ready = Number(mcp.ready_count ?? mcp.ready_servers ?? 0);
+            const total = Number(mcp.server_count ?? mcp.total_servers ?? 0);
+            const tools = Number(mcp.total_tools ?? mcp.ready_tools ?? 0);
+            const offlineCount = Math.max(0, total - ready);
+            if (mcpEl) {
+                const dotCls = ready > 0
+                    ? 'bg-emerald-500'
+                    : (total > 0 ? 'bg-red-500' : 'bg-slate-400');
+                const label = ready > 0
+                    ? `MCP Ready (${tools} tools)`
+                    : (total > 0 ? `MCP Offline (${offlineCount})` : 'No MCP configured');
+                mcpEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${dotCls}"></span><span>${escapeHtml(label)}</span>`;
+            }
+            if (reconBtn) {
+                reconBtn.classList.toggle('hidden', !(total > 0 && ready === 0));
+            }
+            if (modelEl) {
+                const activeModel = (typeof _sessCfg === 'object' && _sessCfg && _sessCfg.model && _sessCfg.model.model)
+                    || data.active_model
+                    || data.default_model
+                    || '';
+                modelEl.textContent = activeModel ? `Model: ${activeModel}` : '';
+            }
+        })
+        .catch(() => {});
+}
+
+function reconnectChatMcp(btn) {
+    if (btn) btn.disabled = true;
+    fetch('/api/mcp/reconnect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        .then(r => r.json())
+        .then(() => { refreshChatOrchestratorBar(); })
+        .catch(() => {})
+        .finally(() => { if (btn) btn.disabled = false; });
+}
+
+(function startChatOrchestratorPolling() {
+    refreshChatOrchestratorBar();
+    clearInterval(_chatOrchTimer);
+    _chatOrchTimer = setInterval(() => {
+        if (!document.hidden) refreshChatOrchestratorBar();
+    }, 10000);
+})();

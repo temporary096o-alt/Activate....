@@ -17,6 +17,7 @@ import {
 } from './gemini.ts';
 import { hashPassword, type WebSessionRecord } from './auth.ts';
 import { getEnvMcpConfig, type McpServerConfig } from './mcp.ts';
+import { DEFAULT_CAPSULE_SETTINGS } from './speed.ts';
 
 export interface RepoSkillSeed {
   name: string;
@@ -45,6 +46,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   timestamp: number;
+  model?: string;
   speaker_agent_id?: string;
   speaker_agent_name?: string;
   usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
@@ -158,6 +160,16 @@ export interface SchedulerRunRecord {
   output: string;
 }
 
+export interface TaskCheckpointRecord {
+  id: number;
+  cycle: number;
+  step: number;
+  label: string;
+  timestamp: number;
+  note: string;
+  tools: string[];
+}
+
 export interface BackgroundTaskRecord {
   id: number;
   title: string;
@@ -172,6 +184,8 @@ export interface BackgroundTaskRecord {
   started_at?: number;
   finished_at?: number;
   updated_at: number;
+  paused_at?: number;
+  elapsed_seconds?: number;
   run_count: number;
   unread: boolean;
   continuous?: boolean;
@@ -180,6 +194,11 @@ export interface BackgroundTaskRecord {
   ends_at?: number;
   error?: string;
   awaiting_approval?: boolean;
+  plan?: string[];
+  current_step?: number;
+  mcp_calls_count?: number;
+  last_mcp_error?: string;
+  checkpoints?: TaskCheckpointRecord[];
   summary: string;
   messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string; timestamp: number }>;
 }
@@ -1129,7 +1148,7 @@ export function createInitialStore(): CowAgentStoreState {
         embedding: 'gemini-embedding-2',
       },
       chat_fallback: {
-        enabled: true,
+        enabled: false,
         chain: [...DEFAULT_CHAT_FALLBACK_CHAIN],
       },
       tts_voice: 'Kore',
@@ -1138,6 +1157,8 @@ export function createInitialStore(): CowAgentStoreState {
         chat_create: true,
         max_concurrency: 5,
       },
+      execution_speed: 'fast',
+      capsule_settings: { ...DEFAULT_CAPSULE_SETTINGS },
     },
     agents,
     defaultAgentId: 'default',
@@ -1370,7 +1391,7 @@ export function buildCapabilitiesOverview(
   const chatFallbackChain = options?.chatFallback?.chain?.length
     ? options.chatFallback.chain
     : [...DEFAULT_CHAT_FALLBACK_CHAIN];
-  const chatFallbackEnabled = options?.chatFallback?.enabled ?? true;
+  const chatFallbackEnabled = options?.chatFallback?.enabled ?? false;
   const ttsVoice = options?.ttsVoice || 'Kore';
   const voiceReplyMode = options?.voiceReplyMode || 'off';
 

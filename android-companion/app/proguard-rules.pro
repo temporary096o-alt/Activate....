@@ -1,0 +1,4 @@
+-keepattributes *Annotation*
+-keep class com.cowagent.companion.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

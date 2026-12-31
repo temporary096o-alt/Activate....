@@ -1,0 +1,380 @@
+                <!-- ====================================================== -->
+                <!-- VIEW: AI Phone Calling                                  -->
+                <!-- ====================================================== -->
+                <div id="view-calling" class="view">
+                    <div class="flex-1 overflow-y-auto px-4 py-5 sm:p-6">
+                        <div class="max-w-6xl mx-auto space-y-5">
+                            <!-- Header -->
+                            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                                <div class="min-w-0">
+                                    <div class="flex items-center gap-2.5 flex-wrap">
+                                        <h2 class="text-xl font-bold text-slate-900 dark:text-slate-100">AI Phone Calling</h2>
+                                        <span id="calling-provider-badge" class="inline-flex items-center gap-1.5 text-xs font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200 whitespace-nowrap">
+                                            <i class="fas fa-circle text-[7px]"></i>
+                                            <span id="calling-provider-badge-text">Not configured</span>
+                                        </span>
+                                    </div>
+                                    <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">Real outbound &amp; inbound PSTN calling powered by Plivo / Twilio / Telnyx / SIP and Gemini Live audio.</p>
+                                </div>
+                                <div class="flex items-center gap-2 flex-wrap">
+                                    <div class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 whitespace-nowrap">
+                                        Today: <strong id="calling-spent-today">$0.00</strong> / <span id="calling-budget-today">$5.00</span>
+                                    </div>
+                                    <button type="button" onclick="loadCallingView(true)" class="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap">
+                                        <i class="fas fa-rotate mr-1"></i>Refresh
+                                    </button>
+                                </div>
+                            </div>
+
+                            <!-- Unconfigured Warning Banner -->
+                            <div id="calling-setup-banner" class="hidden rounded-xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div class="text-xs sm:text-sm text-amber-900 dark:text-amber-200">
+                                    <strong class="font-semibold"><i class="fas fa-triangle-exclamation mr-1.5"></i>Telephony carrier not configured:</strong>
+                                    <span id="calling-setup-banner-text">Configure Plivo, Twilio, Telnyx, or a SIP bridge plus a public HTTPS webhook URL to place real phone calls.</span>
+                                </div>
+                                <button type="button" onclick="switchCallingTab('provider')" class="shrink-0 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 text-white hover:bg-amber-700 cursor-pointer whitespace-nowrap">
+                                    Configure Provider
+                                </button>
+                            </div>
+
+                            <!-- Tabs -->
+                            <div class="flex items-center gap-1 border-b border-slate-200 dark:border-slate-700 overflow-x-auto pb-px" role="tablist" aria-label="Calling sections">
+                                <button type="button" class="calling-tab-btn px-3 py-2 text-xs sm:text-sm font-medium border-b-2 border-primary-500 text-primary-600 dark:text-primary-400 whitespace-nowrap cursor-pointer" data-tab="dialer" onclick="switchCallingTab('dialer')">
+                                    <i class="fas fa-phone mr-1.5"></i>Dialer &amp; Active
+                                </button>
+                                <button type="button" class="calling-tab-btn px-3 py-2 text-xs sm:text-sm font-medium border-b-2 border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 whitespace-nowrap cursor-pointer" data-tab="history" onclick="switchCallingTab('history')">
+                                    <i class="fas fa-clock-rotate-left mr-1.5"></i>History &amp; Reports
+                                </button>
+                                <button type="button" class="calling-tab-btn px-3 py-2 text-xs sm:text-sm font-medium border-b-2 border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 whitespace-nowrap cursor-pointer" data-tab="contacts" onclick="switchCallingTab('contacts')">
+                                    <i class="fas fa-address-book mr-1.5"></i>Contacts &amp; DNC
+                                </button>
+                                <button type="button" class="calling-tab-btn px-3 py-2 text-xs sm:text-sm font-medium border-b-2 border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 whitespace-nowrap cursor-pointer" data-tab="workflows" onclick="switchCallingTab('workflows')">
+                                    <i class="fas fa-diagram-project mr-1.5"></i>Workflows
+                                </button>
+                                <button type="button" class="calling-tab-btn px-3 py-2 text-xs sm:text-sm font-medium border-b-2 border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 whitespace-nowrap cursor-pointer" data-tab="provider" onclick="switchCallingTab('provider')">
+                                    <i class="fas fa-shield-halved mr-1.5"></i>Provider &amp; Compliance
+                                </button>
+                            </div>
+
+                            <!-- Status Toast -->
+                            <div id="calling-toast" class="hidden rounded-lg px-3.5 py-2.5 text-xs sm:text-sm font-medium border"></div>
+
+                            <!-- TAB 1: DIALER & ACTIVE -->
+                            <div id="calling-panel-dialer" class="calling-panel space-y-5">
+                                <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                                    <!-- Command Planner -->
+                                    <div class="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+                                        <div>
+                                            <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Prepare Autonomous Call</h3>
+                                            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">CowAgent creates a conversation plan first and never dials until you explicitly authorize it.</p>
+                                        </div>
+                                        <div>
+                                            <label for="calling-instruction" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Natural-language instruction</label>
+                                            <textarea id="calling-instruction" rows="3" placeholder="e.g. Call Rahul and discuss tomorrow's meeting at 11 AM, confirm agenda and whether it's online or in person." class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-primary-500"></textarea>
+                                        </div>
+                                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                            <div>
+                                                <label for="calling-recipient" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Contact name (optional)</label>
+                                                <input id="calling-recipient" type="text" placeholder="Rahul" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100">
+                                            </div>
+                                            <div>
+                                                <label for="calling-phone" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Phone number (E.164 or Indian 10-digit)</label>
+                                                <input id="calling-phone" type="tel" placeholder="+91 9876543210" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 font-mono">
+                                            </div>
+                                        </div>
+                                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                            <div>
+                                                <label for="calling-workflow" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Workflow</label>
+                                                <select id="calling-workflow" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs text-slate-900 dark:text-slate-100"></select>
+                                            </div>
+                                            <div>
+                                                <label for="calling-language" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Language</label>
+                                                <select id="calling-language" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs text-slate-900 dark:text-slate-100">
+                                                    <option value="hinglish">Hinglish (Hindi + English)</option>
+                                                    <option value="hi-IN">Hindi (hi-IN)</option>
+                                                    <option value="en-IN">English - India (en-IN)</option>
+                                                    <option value="en-US">English - US (en-US)</option>
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label for="calling-voice" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">AI Voice</label>
+                                                <select id="calling-voice" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs text-slate-900 dark:text-slate-100"></select>
+                                            </div>
+                                        </div>
+                                        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+                                            <label class="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                                                <input id="calling-recording-consent" type="checkbox" class="rounded border-slate-300">
+                                                <span>Play recording/transcription notice before AI speaks</span>
+                                            </label>
+                                            <button type="button" id="calling-prepare-btn" onclick="prepareCallDraftFromForm()" class="px-4 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-sm font-medium cursor-pointer whitespace-nowrap">
+                                                <i class="fas fa-wand-magic-sparkles mr-1.5"></i>Prepare Call Plan
+                                            </button>
+                                        </div>
+
+                                        <!-- Disambiguation Picker -->
+                                        <div id="calling-ambiguous-box" class="hidden rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 p-3 space-y-2">
+                                            <div class="text-xs font-semibold text-amber-900 dark:text-amber-200">Multiple contacts matched. Select the exact person to call:</div>
+                                            <div id="calling-ambiguous-list" class="space-y-1.5"></div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Draft Authorization / Quick Examples -->
+                                    <div class="lg:col-span-5 space-y-4">
+                                        <div id="calling-draft-card" class="hidden rounded-xl border-2 border-primary-400/70 dark:border-primary-600/70 bg-white dark:bg-slate-900 p-4 space-y-3"></div>
+                                        <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 p-4 space-y-2.5">
+                                            <div class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Quick Command Examples</div>
+                                            <div class="flex flex-col gap-1.5" id="calling-quick-examples">
+                                                <button type="button" onclick="useCallingExample('Call Rahul and discuss tomorrow\'s meeting timing and agenda.')" class="text-left text-xs px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-primary-400 text-slate-700 dark:text-slate-200 cursor-pointer">
+                                                    "Call Rahul and discuss tomorrow's meeting timing and agenda."
+                                                </button>
+                                                <button type="button" onclick="useCallingExample('Call this restaurant and ask whether a table for 4 is available at 8 PM tonight.')" class="text-left text-xs px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-primary-400 text-slate-700 dark:text-slate-200 cursor-pointer">
+                                                    "Call this restaurant and ask whether a table for 4 is available at 8 PM tonight."
+                                                </button>
+                                                <button type="button" onclick="useCallingExample('Call customer support, explain my delayed delivery, and ask for the ticket number and ETA.')" class="text-left text-xs px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-primary-400 text-slate-700 dark:text-slate-200 cursor-pointer">
+                                                    "Call customer support, explain my delayed delivery, and ask for the ticket number and ETA."
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <!-- Active Live Calls -->
+                                <div class="space-y-3">
+                                    <div class="flex items-center justify-between">
+                                        <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Active &amp; Pending Calls</h3>
+                                        <span id="calling-active-count" class="text-xs text-slate-500 dark:text-slate-400">0 active</span>
+                                    </div>
+                                    <div id="calling-active-list" class="space-y-3">
+                                        <div class="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                                            No active calls right now. Prepare a call plan above to review and authorize.
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- TAB 2: HISTORY & REPORTS -->
+                            <div id="calling-panel-history" class="calling-panel hidden space-y-4">
+                                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                    <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Call History &amp; Structured Reports</h3>
+                                    <input id="calling-history-filter" type="search" oninput="renderCallingHistory()" placeholder="Filter by contact, phone, status..." class="w-full sm:w-64 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100">
+                                </div>
+                                <div id="calling-history-list" class="space-y-3"></div>
+                            </div>
+
+                            <!-- TAB 3: CONTACTS & DNC -->
+                            <div id="calling-panel-contacts" class="calling-panel hidden space-y-5">
+                                <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                                    <div class="lg:col-span-7 space-y-4">
+                                        <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 space-y-3">
+                                            <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Add Contact</h3>
+                                            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                                <input id="contact-name" type="text" placeholder="Full name" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100">
+                                                <input id="contact-phone" type="tel" placeholder="+91 9876543210" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                                <input id="contact-company" type="text" placeholder="Company / Role (optional)" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100">
+                                            </div>
+                                            <div class="flex items-center justify-between gap-2 flex-wrap">
+                                                <label class="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                                                    <input id="contact-dnc" type="checkbox" class="rounded border-slate-300">
+                                                    <span>Mark Do Not Call (DNC)</span>
+                                                </label>
+                                                <button type="button" onclick="saveCallingContact()" class="px-3 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-xs font-medium cursor-pointer">Save Contact</button>
+                                            </div>
+                                        </div>
+                                        <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 space-y-3">
+                                            <div class="flex items-center justify-between gap-2 flex-wrap">
+                                                <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Saved Contacts</h3>
+                                                <input id="contact-search" type="search" oninput="renderCallingContacts()" placeholder="Search contacts..." class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100">
+                                            </div>
+                                            <div id="calling-contacts-list" class="space-y-2"></div>
+                                        </div>
+                                    </div>
+                                    <div class="lg:col-span-5">
+                                        <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 space-y-3">
+                                            <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Do Not Call / Blocked Numbers</h3>
+                                            <p class="text-xs text-slate-500 dark:text-slate-400">CowAgent strictly blocks outbound calls to numbers listed here.</p>
+                                            <div class="flex gap-2">
+                                                <input id="dnc-phone-input" type="tel" placeholder="+91 9876543210" class="flex-1 min-w-0 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                                <button type="button" onclick="addBlockedNumber()" class="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium cursor-pointer whitespace-nowrap">Block</button>
+                                            </div>
+                                            <div id="calling-blocked-list" class="space-y-1.5"></div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- TAB 4: WORKFLOWS -->
+                            <div id="calling-panel-workflows" class="calling-panel hidden space-y-5">
+                                <div id="calling-workflows-grid" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+                                <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3">
+                                    <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Create Custom Workflow</h3>
+                                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                        <input id="wf-name" type="text" placeholder="Workflow name" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100">
+                                        <select id="wf-category" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100">
+                                            <option value="personal">Personal</option>
+                                            <option value="business">Business</option>
+                                            <option value="research">Research</option>
+                                            <option value="followup">Follow-up</option>
+                                            <option value="customer">Customer</option>
+                                        </select>
+                                        <select id="wf-lang" class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100">
+                                            <option value="hinglish">Hinglish</option>
+                                            <option value="hi-IN">Hindi</option>
+                                            <option value="en-IN">English (IN)</option>
+                                            <option value="en-US">English (US)</option>
+                                        </select>
+                                    </div>
+                                    <input id="wf-objective" type="text" placeholder="Objective template" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100">
+                                    <textarea id="wf-questions" rows="3" placeholder="Required questions (one per line)" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"></textarea>
+                                    <div class="flex justify-end">
+                                        <button type="button" onclick="saveCallingWorkflow()" class="px-4 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-xs font-medium cursor-pointer">Save Workflow</button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- TAB 5: PROVIDER & COMPLIANCE -->
+                            <div id="calling-panel-provider" class="calling-panel hidden space-y-5">
+                                <!-- Comparison Matrix -->
+                                <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden">
+                                    <div class="px-4 py-3 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between flex-wrap gap-2">
+                                        <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Real Telephony Provider Comparison (2026)</h3>
+                                        <span class="text-xs text-emerald-700 dark:text-emerald-300 font-medium">Recommended for India: Plivo</span>
+                                    </div>
+                                    <div class="hidden md:block overflow-x-auto">
+                                        <table class="w-full text-left text-xs">
+                                            <thead class="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300">
+                                                <tr>
+                                                    <th class="px-3 py-2 font-semibold">Provider</th>
+                                                    <th class="px-3 py-2 font-semibold">India Outbound</th>
+                                                    <th class="px-3 py-2 font-semibold">WS Media Stream</th>
+                                                    <th class="px-3 py-2 font-semibold">India Support</th>
+                                                    <th class="px-3 py-2 font-semibold">KYC / Caller ID</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody id="calling-comparison-body" class="divide-y divide-slate-200 dark:divide-slate-700 text-slate-700 dark:text-slate-200"></tbody>
+                                        </table>
+                                    </div>
+                                    <div id="calling-comparison-cards" class="md:hidden divide-y divide-slate-200 dark:divide-slate-700 text-xs"></div>
+                                </div>
+
+                                <!-- Credentials Form -->
+                                <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+                                    <div class="flex items-start justify-between gap-2 flex-wrap">
+                                        <div>
+                                            <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Encrypted Carrier Credentials</h3>
+                                            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Secrets are encrypted on disk with AES-256-GCM and never returned to browsers or Android apps.</p>
+                                        </div>
+                                        <span id="calling-creds-status" class="text-xs font-medium text-slate-500"></span>
+                                    </div>
+                                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                        <div>
+                                            <label for="cfg-provider" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Active Provider</label>
+                                            <select id="cfg-provider" onchange="toggleProviderFields()" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100">
+                                                <option value="plivo">Plivo (Recommended for India)</option>
+                                                <option value="twilio">Twilio (Global / US)</option>
+                                                <option value="telnyx">Telnyx (Call Control V2)</option>
+                                                <option value="sip_custom">Custom SIP / Voice Bridge</option>
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label for="cfg-from-number" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Verified From Number (E.164)</label>
+                                            <input id="cfg-from-number" type="tel" placeholder="+9180XXXXXXXX" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                        <div>
+                                            <label for="cfg-webhook-base" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Public HTTPS Webhook Base URL</label>
+                                            <input id="cfg-webhook-base" type="url" placeholder="https://your-domain.example.com" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                    </div>
+
+                                    <!-- Provider-specific secrets -->
+                                    <div id="cfg-fields-plivo" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div>
+                                            <label for="cfg-plivo-auth-id" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Plivo Auth ID</label>
+                                            <input id="cfg-plivo-auth-id" type="text" placeholder="Leave blank to keep saved" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                        <div>
+                                            <label for="cfg-plivo-auth-token" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Plivo Auth Token</label>
+                                            <input id="cfg-plivo-auth-token" type="password" placeholder="Leave blank to keep saved" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                    </div>
+                                    <div id="cfg-fields-twilio" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div>
+                                            <label for="cfg-twilio-sid" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Twilio Account SID</label>
+                                            <input id="cfg-twilio-sid" type="text" placeholder="AC..." class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                        <div>
+                                            <label for="cfg-twilio-token" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Twilio Auth Token</label>
+                                            <input id="cfg-twilio-token" type="password" placeholder="Leave blank to keep saved" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                    </div>
+                                    <div id="cfg-fields-telnyx" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div>
+                                            <label for="cfg-telnyx-key" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Telnyx API Key</label>
+                                            <input id="cfg-telnyx-key" type="password" placeholder="KEY..." class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                        <div>
+                                            <label for="cfg-telnyx-conn" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Telnyx Connection ID</label>
+                                            <input id="cfg-telnyx-conn" type="text" placeholder="Connection UUID" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                    </div>
+                                    <div id="cfg-fields-sip_custom" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div>
+                                            <label for="cfg-sip-url" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Custom SIP Bridge HTTPS URL</label>
+                                            <input id="cfg-sip-url" type="url" placeholder="https://sip-bridge.example.com" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                        <div>
+                                            <label for="cfg-sip-token" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">SIP Bridge Bearer Token</label>
+                                            <input id="cfg-sip-token" type="password" placeholder="Leave blank to keep saved" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                    </div>
+
+                                    <!-- Compliance & Limits -->
+                                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
+                                        <div>
+                                            <label for="cfg-max-duration" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Max Call (sec)</label>
+                                            <input id="cfg-max-duration" type="number" min="60" max="1800" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100">
+                                        </div>
+                                        <div>
+                                            <label for="cfg-daily-budget" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Daily Budget ($)</label>
+                                            <input id="cfg-daily-budget" type="number" min="0.5" step="0.5" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100">
+                                        </div>
+                                        <div>
+                                            <label for="cfg-max-concurrent" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Max Concurrent</label>
+                                            <input id="cfg-max-concurrent" type="number" min="1" max="5" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100">
+                                        </div>
+                                        <div>
+                                            <label for="cfg-retention" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Retention (days)</label>
+                                            <input id="cfg-retention" type="number" min="1" max="365" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100">
+                                        </div>
+                                    </div>
+                                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div>
+                                            <label for="cfg-webhook-secret" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Custom Webhook Secret (HMAC fallback)</label>
+                                            <input id="cfg-webhook-secret" type="password" placeholder="Leave blank to keep saved" class="w-full rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 font-mono">
+                                        </div>
+                                        <div class="flex flex-col justify-end gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+                                            <label class="inline-flex items-center gap-2 cursor-pointer">
+                                                <input id="cfg-inbound-enabled" type="checkbox" class="rounded border-slate-300">
+                                                <span>Answer inbound calls to verified number</span>
+                                            </label>
+                                            <label class="inline-flex items-center gap-2 cursor-pointer">
+                                                <input id="cfg-recording-default" type="checkbox" class="rounded border-slate-300">
+                                                <span>Enable recording/transcription consent notice by default</span>
+                                            </label>
+                                        </div>
+                                    </div>
+                                    <div class="flex justify-end pt-1">
+                                        <button type="button" onclick="saveCallingProviderConfig()" class="px-4 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-xs font-semibold cursor-pointer">
+                                            <i class="fas fa-lock mr-1.5"></i>Save Encrypted Configuration
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <!-- Audit Log -->
+                                <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 space-y-2.5">
+                                    <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Security &amp; Calling Audit Log</h3>
+                                    <div id="calling-audit-list" class="max-h-60 overflow-y-auto space-y-1.5 text-xs font-mono"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>

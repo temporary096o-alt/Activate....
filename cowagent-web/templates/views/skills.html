@@ -50,10 +50,50 @@
                                 </section>
 
                                 <section id="skills-pane-mcp" class="hidden">
+                                    <div id="mcp-diagnostics-bar" class="mb-4 bg-panel rounded-xl border border-slate-200 dark:border-white/10 p-4">
+                                        <div class="flex flex-wrap items-center justify-between gap-3">
+                                            <div class="min-w-0">
+                                                <div class="flex items-center gap-2">
+                                                    <span class="text-sm font-semibold text-slate-800 dark:text-slate-100">Central Android &amp; MCP Orchestrator</span>
+                                                    <span id="mcp-health-pill" class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 dark:bg-white/10 text-slate-500 dark:text-slate-300">Checking...</span>
+                                                </div>
+                                                <p id="mcp-health-sub" class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Verify live handshake, tool schemas, screen read, screenshot retrieval, harmless Android check, and multi-model compatibility.</p>
+                                            </div>
+                                            <div class="flex flex-wrap items-center gap-2">
+                                                <button type="button" id="mcp-quick-android-btn" onclick="openQuickAndroidMcpEditor()"
+                                                        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-900/20 hover:bg-amber-100 dark:hover:bg-amber-900/40 cursor-pointer transition-colors">
+                                                    <i class="fas fa-mobile-screen-button text-[11px]"></i><span>Configure Android MCP</span>
+                                                </button>
+                                                <button type="button" id="mcp-reconnect-btn" onclick="triggerMcpReconnect()"
+                                                        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/5 cursor-pointer transition-colors">
+                                                    <i class="fas fa-rotate text-[11px]"></i><span>Reconnect MCP</span>
+                                                </button>
+                                                <button type="button" id="mcp-diag-btn" onclick="runMcpSuiteDiagnostics()"
+                                                        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-primary-200 dark:border-primary-500/30 text-primary-600 dark:text-primary-300 bg-primary-50/70 dark:bg-primary-900/20 hover:bg-primary-100 dark:hover:bg-primary-900/40 cursor-pointer transition-colors">
+                                                    <i class="fas fa-stethoscope text-[11px]"></i><span>Run Diagnostics</span>
+                                                </button>
+                                                <button type="button" id="mcp-models-diag-btn" onclick="runAllModelsMcpDiagnostics()"
+                                                        class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-primary-500 hover:bg-primary-600 text-white cursor-pointer transition-colors">
+                                                    <i class="fas fa-vial-circle-check text-[11px]"></i><span>Test All Models</span>
+                                                </button>
+                                            </div>
+                                        </div>
+                                        <div class="flex flex-wrap items-center gap-4 mt-3 pt-2.5 border-t border-slate-100 dark:border-white/5 text-xs text-slate-600 dark:text-slate-300">
+                                            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                                                <input type="checkbox" id="mcp-diag-screenshot" class="w-3.5 h-3.5 accent-primary-500 rounded">
+                                                <span>Check screenshot retrieval</span>
+                                            </label>
+                                            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none" title="Sends a harmless fast text/clipboard probe only when explicitly checked">
+                                                <input type="checkbox" id="mcp-diag-typing" class="w-3.5 h-3.5 accent-primary-500 rounded">
+                                                <span>Run full-text typing test</span>
+                                            </label>
+                                        </div>
+                                        <div id="mcp-diagnostics-output" class="hidden mt-3 pt-3 border-t border-slate-200 dark:border-white/10 space-y-3"></div>
+                                    </div>
                                     <div id="mcp-empty" class="cap-empty">
                                         <div class="cap-empty-icon"><i class="fas fa-plug"></i></div>
-                                        <p class="text-sm font-medium text-slate-600 dark:text-slate-300" data-i18n="mcp_empty">还没有接入 MCP 工具</p>
-                                        <p class="text-xs text-slate-400 dark:text-slate-500 mt-1" data-i18n="mcp_empty_hint">可以手动填写，也可以直接粘贴 MCP 市场提供的 JSON 配置</p>
+                                        <p class="text-sm font-medium text-slate-600 dark:text-slate-300" data-i18n="mcp_empty">No MCP servers connected yet</p>
+                                        <p class="text-xs text-slate-400 dark:text-slate-500 mt-1" data-i18n="mcp_empty_hint">Configure your Android Remote Control MCP URL and authentication method, or paste JSON config.</p>
                                     </div>
                                     <div id="mcp-list" class="grid gap-3 sm:grid-cols-2 hidden"></div>
                                 </section>

@@ -103,9 +103,10 @@ function loadTaskBoard() {
         boardFetchJSON('/api/tasks?agent_id=&limit=300'),
         boardFetchJSON('/api/approvals?status=pending&agent_id='),
         boardSettings ? Promise.resolve({ settings: boardSettings }) : boardFetchJSON('/api/tasks/settings?agent_id=').catch(() => ({ settings: null })),
+        fetch('/api/orchestrator/status').then(r => r.json()).catch(() => null),
         // Cards fall back to the default face without the roster.
         agentCatalog.length ? Promise.resolve() : loadAgentCatalog().catch(() => {}),
-    ]).then(([taskData, apprData, settingsData]) => {
+    ]).then(([taskData, apprData, settingsData, orchData]) => {
         boardLoaded = true;
         if (lanes) lanes.classList.remove('is-loading');
         boardTasks = taskData.tasks || [];
@@ -114,6 +115,7 @@ function loadTaskBoard() {
         if (settingsData.settings) boardSettings = settingsData.settings;
         if (!taskData.enabled) { setTaskFeatureEnabled(false); return; }
         renderTaskBoard();
+        renderBoardOrchestratorPanel(orchData);
         if (typeof renderApprovalInbox === 'function') renderApprovalInbox(boardApprovals);
     }).catch(() => {
         if (lanes && !boardLoaded) {
@@ -123,6 +125,366 @@ function loadTaskBoard() {
         boardLoading = false;
         scheduleBoardRefresh();
     });
+}
+
+var orchModelsOpen = false;
+var orchCapsuleOpen = false;
+var orchLastData = null;
+
+function setOrchestratorSpeed(mode) {
+    fetch('/api/orchestrator/speed', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+    })
+        .then(r => r.json())
+        .then(data => {
+            if (data && data.status === 'success' && orchLastData) {
+                orchLastData.execution_speed = data.execution_speed;
+                orchLastData.speed_profile = data.speed_profile;
+                try { localStorage.setItem('cow_speed_mode', data.execution_speed); } catch (_) {}
+                renderBoardOrchestratorPanel(orchLastData);
+            }
+        })
+        .catch(() => {});
+}
+
+function toggleOrchModelsPanel() {
+    orchModelsOpen = !orchModelsOpen;
+    if (orchLastData) renderBoardOrchestratorPanel(orchLastData);
+}
+
+function toggleOrchCapsulePanel() {
+    orchCapsuleOpen = !orchCapsuleOpen;
+    if (orchLastData) renderBoardOrchestratorPanel(orchLastData);
+}
+
+function probeLiveGeminiModels(btn) {
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-1"></i>Probing...';
+    }
+    fetch('/api/models/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ probe: true, force: true }),
+    })
+        .then(r => r.json())
+        .then(data => {
+            if (orchLastData && Array.isArray(data && data.capabilities)) {
+                orchLastData.model_capabilities = data.capabilities;
+                orchModelsOpen = true;
+                renderBoardOrchestratorPanel(orchLastData);
+            } else {
+                loadTaskBoard();
+            }
+        })
+        .catch(() => {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="fas fa-bolt mr-1"></i>Probe Live Models';
+            }
+        });
+}
+
+function updateCapsulePref(patch) {
+    fetch('/api/sync/preferences', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capsule_settings: patch }),
+    })
+        .then(r => r.json())
+        .then(data => {
+            if (data && data.status === 'success' && orchLastData) {
+                orchLastData.capsule_settings = data.capsule_settings;
+                renderBoardOrchestratorPanel(orchLastData);
+            }
+        })
+        .catch(() => {});
+}
+
+function restoreCapsulePosition() {
+    updateCapsulePref({ last_x_ratio: 0.94, last_y_ratio: 0.58, auto_hide_edge: false, idle_opacity: 0.92 });
+}
+
+function quickSwitchActiveModel(modelId) {
+    if (!modelId) return;
+    fetch('/api/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'set_capability', capability: 'chat', provider_id: 'gemini', model: modelId }),
+    })
+        .then(r => r.json())
+        .then(() => loadTaskBoard())
+        .catch(() => {});
+}
+
+function toggleCapsuleShortcut(key) {
+    const cur = (orchLastData && orchLastData.capsule_settings && Array.isArray(orchLastData.capsule_settings.shortcuts))
+        ? [...orchLastData.capsule_settings.shortcuts]
+        : ['ask', 'voice', 'tasks', 'speed'];
+    const idx = cur.indexOf(key);
+    if (idx >= 0) {
+        if (cur.length > 1) cur.splice(idx, 1);
+    } else {
+        cur.push(key);
+    }
+    updateCapsulePref({ shortcuts: cur });
+}
+
+function renderBoardOrchestratorPanel(orch) {
+    const panel = document.getElementById('board-orchestrator-panel');
+    if (!panel) return;
+    if (!orch || orch.status !== 'success') {
+        panel.classList.add('hidden');
+        return;
+    }
+    orchLastData = orch;
+    panel.classList.remove('hidden');
+    const mcp = orch.mcp || {};
+    const ready = Number(mcp.ready_count ?? mcp.ready_servers ?? 0);
+    const total = Number(mcp.server_count ?? mcp.total_servers ?? 0);
+    const totalTools = Number(mcp.total_tools ?? mcp.ready_tools ?? 0);
+    const offlineCount = Math.max(0, total - ready);
+    const mcpCls = ready > 0
+        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+        : 'bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300';
+    const mcpText = ready > 0
+        ? `MCP Online (${totalTools} tools)`
+        : (total > 0 ? `MCP Offline (${offlineCount})` : 'MCP Unconfigured');
+
+    const activeSpeed = orch.execution_speed || 'fast';
+    const speedBtn = (mode, label, icon) => {
+        const active = activeSpeed === mode;
+        const cls = active
+            ? 'bg-primary-500 text-white border-primary-500'
+            : 'bg-transparent text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:bg-slate-50 dark:hover:bg-white/5';
+        return `<button type="button" data-speed-mode="${mode}" onclick="setOrchestratorSpeed('${mode}')" class="px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors whitespace-nowrap ${cls}"><i class="fas ${icon} mr-1 text-[10px]"></i>${label}</button>`;
+    };
+
+    const rawTasks = Array.isArray(orch.active_tasks)
+        ? orch.active_tasks
+        : (Array.isArray(orch.tasks) ? orch.tasks : []);
+    const activeTasks = rawTasks.filter(tk => ['running', 'queued', 'stopping', 'waiting'].includes(tk.status));
+    const feed = Array.isArray(orch.execution_feed) ? orch.execution_feed.slice(0, 6) : [];
+    const pendingCount = Number(
+        orch.pending_approvals_count
+        ?? (Array.isArray(orch.pending_approvals) ? orch.pending_approvals.length : 0),
+    );
+    const headerModel = orch.active_model || orch.default_model || 'No model';
+    const devStatus = orch.device_status || {};
+    const androidBadge = devStatus.android_mcp_connected
+        ? '<span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">Android Live</span>'
+        : '<span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-500 dark:bg-white/10 dark:text-slate-400">Android Offline</span>';
+
+    const activeHtml = activeTasks.length ? activeTasks.map(tk => {
+        const tid = Number(tk.id ?? tk.task_id ?? 0);
+        const paused = tk.status === 'waiting' && !tk.awaiting_approval;
+        const stepStr = tk.plan && tk.plan.length
+            ? `Step ${Math.min((tk.current_step || 0) + 1, tk.plan.length)}/${tk.plan.length}`
+            : `Run ${tk.run_count || 1}`;
+        const elapsed = Number(tk.elapsed_seconds || 0);
+        const maxDur = Number(tk.duration_minutes ? tk.duration_minutes * 60 : (tk.max_duration_seconds || 3600));
+        const rem = typeof tk.remaining_seconds === 'number' ? tk.remaining_seconds : Math.max(0, maxDur - elapsed);
+        const ctrlBtn = tk.status === 'running'
+            ? `<button type="button" onclick="boardTaskAction('pause', { id: ${tid} })" class="px-2 py-0.5 rounded text-[11px] bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 hover:bg-amber-100 cursor-pointer"><i class="fas fa-pause mr-1"></i>Pause</button>`
+            : (paused
+                ? `<button type="button" onclick="boardTaskAction('resume', { id: ${tid} })" class="px-2 py-0.5 rounded text-[11px] bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 cursor-pointer"><i class="fas fa-play mr-1"></i>Resume</button>`
+                : '');
+        return `
+            <div class="flex flex-wrap items-center justify-between gap-2 py-1.5 border-b border-slate-100 dark:border-white/5 last:border-0 text-xs">
+                <div class="min-w-0 flex-1">
+                    <span class="font-medium text-slate-700 dark:text-slate-200 cursor-pointer hover:underline" onclick="openBoardDetail(${tid})">#${tid} ${escapeHtml(tk.title || '')}</span>
+                    <div class="text-[11px] text-slate-400 font-mono truncate">${escapeHtml(tk.model || headerModel || '')} · ${escapeHtml(stepStr)} · ${elapsed}s / ${rem}s left · MCP ${Number(tk.mcp_calls_count || 0)}</div>
+                </div>
+                <div class="flex items-center gap-1.5">
+                    ${ctrlBtn}
+                    <button type="button" onclick="boardTaskAction('cancel', { id: ${tid} })" class="px-2 py-0.5 rounded text-[11px] bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-300 hover:bg-red-100 cursor-pointer"><i class="fas fa-stop mr-1"></i>Stop</button>
+                </div>
+            </div>`;
+    }).join('') : '<p class="text-xs text-slate-400 py-1">No running or paused background tasks right now.</p>';
+
+    const feedHtml = feed.length ? feed.map(ev => `
+        <div class="flex items-center justify-between gap-2 text-[11px] py-1 border-b border-slate-100 dark:border-white/5 last:border-0">
+            <span class="font-mono text-slate-600 dark:text-slate-300 truncate">${escapeHtml(ev.tool || ev.phase || 'event')} <span class="text-slate-400">(${escapeHtml(ev.model || '')})</span></span>
+            <span class="flex-shrink-0 font-mono ${ev.ok === false ? 'text-red-500' : 'text-emerald-600'}">${ev.ok === false ? 'ERR' : 'OK'}${typeof ev.latency_ms === 'number' ? ` ${ev.latency_ms}ms` : ''}</span>
+        </div>`).join('') : '<p class="text-[11px] text-slate-400 py-1">No tool executions recorded yet.</p>';
+
+    // Model capabilities comparison table (chat & agent models)
+    const capsList = Array.isArray(orch.model_capabilities)
+        ? orch.model_capabilities.filter(m => Array.isArray(m.capabilities) && (m.capabilities.includes('text') || m.capabilities.includes('agent'))).slice(0, 18)
+        : [];
+    const statusPill = (m) => {
+        const tier = m && m.tier_status;
+        const st = m && m.probe_status;
+        if (st === 'available' || tier === 'available_free') return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">Ready (Free Tier)</span>';
+        if (tier === 'daily_quota_used') return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">Daily Quota Used</span>';
+        if (tier === 'rate_limited_rpm_tpm' || st === 'rate_limited') {
+            const wait = typeof m.retry_after_seconds === 'number' && m.retry_after_seconds > 0 ? ` (${m.retry_after_seconds}s)` : '';
+            return `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">Rate Limit${wait}</span>`;
+        }
+        if (st === 'paid_required' || tier === 'paid_required') return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-purple-50 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300">Paid Key Req.</span>';
+        if (st === 'unavailable') return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300">404</span>';
+        if (st === 'error') return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300">Error</span>';
+        return '<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-500 dark:bg-white/10 dark:text-slate-400">Unprobed</span>';
+    };
+    const modelsDrawer = orchModelsOpen ? `
+        <div class="mt-3 pt-3 border-t border-slate-100 dark:border-white/5">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <span class="text-[11px] font-semibold text-slate-700 dark:text-slate-200">Real Gemini Model Capability Matrix (No Silent Fallback)</span>
+                <button type="button" onclick="probeLiveGeminiModels(this)" class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-primary-500 hover:bg-primary-600 text-white cursor-pointer">
+                    <i class="fas fa-bolt mr-1"></i>Probe Live Models
+                </button>
+            </div>
+            <div class="mb-2.5 rounded-lg bg-amber-50/80 dark:bg-amber-900/20 border border-amber-200/70 dark:border-amber-700/40 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200 leading-relaxed">
+                <strong>Quota &amp; Tier Notice:</strong> Server-side Gemini limits (RPM/TPM &amp; daily RPD) are enforced by Google on your configured API key and cannot be bypassed in code. Continuous loops now auto-compact old screen dumps and respect <code class="font-mono">Retry-After</code> cooldowns. To unlock higher/paid limits, attach a billing-enabled Gemini API key in server Secrets.
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-[11px] text-left border-collapse">
+                    <thead>
+                        <tr class="text-slate-400 border-b border-slate-100 dark:border-white/5">
+                            <th class="py-1.5 pr-2 font-medium">Model ID</th>
+                            <th class="py-1.5 px-2 font-medium">Status</th>
+                            <th class="py-1.5 px-2 font-medium">Latency</th>
+                            <th class="py-1.5 px-2 font-medium">Tools</th>
+                            <th class="py-1.5 px-2 font-medium">Thinking Levels</th>
+                            <th class="py-1.5 px-2 font-medium">Tier</th>
+                            <th class="py-1.5 pl-2 font-medium text-right">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${capsList.map(m => {
+                            const isActive = m.model_id === headerModel;
+                            const isReady = m.probe_status === 'available' || m.tier_status === 'available_free';
+                            const actionCell = isActive
+                                ? '<span class="text-[10px] font-medium text-emerald-600 dark:text-emerald-300">Active</span>'
+                                : (isReady
+                                    ? `<button type="button" onclick="quickSwitchActiveModel('${escapeHtml(m.model_id)}')" class="px-2 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium cursor-pointer">Use</button>`
+                                    : '<span class="text-[10px] text-slate-400">—</span>');
+                            return `
+                        <tr class="border-b border-slate-100/70 dark:border-white/5 last:border-0">
+                            <td class="py-1.5 pr-2 font-mono text-slate-700 dark:text-slate-200 whitespace-nowrap">${escapeHtml(m.model_id)}</td>
+                            <td class="py-1.5 px-2 whitespace-nowrap" title="${escapeHtml(m.probe_error || '')}">${statusPill(m)}</td>
+                            <td class="py-1.5 px-2 font-mono text-slate-500 whitespace-nowrap">${m.probe_latency_ms ? `${m.probe_latency_ms}ms` : '—'}</td>
+                            <td class="py-1.5 px-2 text-slate-500 whitespace-nowrap">${m.native_tool_calling ? 'Native' : 'Adapter'}</td>
+                            <td class="py-1.5 px-2 font-mono text-slate-500 whitespace-nowrap">${(m.thinking_levels || []).join(', ') || 'auto'}</td>
+                            <td class="py-1.5 px-2 whitespace-nowrap">${m.paid_tier_required ? '<span class="text-purple-600 dark:text-purple-300">Paid</span>' : '<span class="text-emerald-600 dark:text-emerald-300">Free</span>'}</td>
+                            <td class="py-1.5 pl-2 text-right whitespace-nowrap">${actionCell}</td>
+                        </tr>`;
+                        }).join('')}
+                    </tbody>
+                </table>
+            </div>
+        </div>` : '';
+
+    // Floating Capsule & Android Companion sync panel
+    const cap = orch.capsule_settings || {
+        enabled: true, always_visible: true, idle_opacity: 0.92, card_size: 1.0,
+        auto_hide_edge: false, hide_in_fullscreen: true, quick_settings_enabled: true,
+        default_assistant_hint: false, shortcuts: ['ask', 'voice', 'tasks', 'speed'],
+        last_x_ratio: 0.94, last_y_ratio: 0.58,
+    };
+    const capShortcuts = Array.isArray(cap.shortcuts) ? cap.shortcuts : ['ask', 'voice', 'tasks', 'speed'];
+    const capToggle = (key, label) => `
+        <label class="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer py-1">
+            <span>${label}</span>
+            <input type="checkbox" ${cap[key] ? 'checked' : ''} onchange="updateCapsulePref({ ${key}: this.checked })" class="w-3.5 h-3.5 accent-primary-500 rounded">
+        </label>`;
+    const capsuleDrawer = orchCapsuleOpen ? `
+        <div class="mt-3 pt-3 border-t border-slate-100 dark:border-white/5">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div>
+                    <span class="text-[11px] font-semibold text-slate-700 dark:text-slate-200">Native Android Floating Capsule Settings (Synced via /api/sync/preferences)</span>
+                    <p class="text-[10px] text-slate-400 mt-0.5">Floating over other Android apps requires installing the native companion APK built from <code class="font-mono">android-companion/</code>. A browser/PWA app cannot draw over other apps.</p>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <a href="/api/companion/download" download="cowagent-android-companion.zip" class="px-2 py-1 rounded bg-primary-500 hover:bg-primary-600 text-white text-[10px] font-medium whitespace-nowrap"><i class="fas fa-download mr-1"></i>Download Source ZIP</a>
+                    <button type="button" onclick="restoreCapsulePosition()" class="px-2 py-1 rounded border border-slate-200 dark:border-white/10 text-[10px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/5 cursor-pointer whitespace-nowrap">Restore Position</button>
+                </div>
+            </div>
+            <div class="mb-2.5 rounded-lg bg-sky-50/80 dark:bg-sky-900/20 border border-sky-200/70 dark:border-sky-700/40 px-3 py-2 text-[10.5px] text-sky-900 dark:text-sky-200 leading-relaxed">
+                <strong>Updated Companion Fixes (API 34–35):</strong> Fixed Android 14/15 foreground-service overlay crash (<code class="font-mono">specialUse</code>), replaced off-screen edge hiding with safe <code class="font-mono">WindowInsets</code> bounds, defaulted auto-hide <strong>OFF</strong>, and added rotation clamping. On Xiaomi/MIUI, Oppo, Vivo &amp; Realme phones, also enable <em>Display pop-up windows while running in background</em> and <em>Autostart</em> in App Info.
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div class="rounded-lg bg-slate-50 dark:bg-white/[0.03] px-3 py-2 space-y-0.5">
+                    ${capToggle('enabled', 'Enable floating capsule')}
+                    ${capToggle('always_visible', 'Always visible over apps')}
+                    ${capToggle('auto_hide_edge', 'Auto-hide at screen edge')}
+                    ${capToggle('hide_in_fullscreen', 'Hide in fullscreen apps')}
+                    ${capToggle('quick_settings_enabled', 'Available in Quick Settings')}
+                    ${capToggle('default_assistant_hint', 'Default assistant prompt')}
+                </div>
+                <div class="rounded-lg bg-slate-50 dark:bg-white/[0.03] px-3 py-2 space-y-2.5 text-[11px]">
+                    <div>
+                        <div class="flex justify-between text-slate-600 dark:text-slate-300 mb-1"><span>Idle opacity</span><span class="font-mono">${Math.round((cap.idle_opacity || 0.92) * 100)}%</span></div>
+                        <input type="range" min="0.25" max="1" step="0.05" value="${cap.idle_opacity || 0.92}" onchange="updateCapsulePref({ idle_opacity: Number(this.value) })" class="w-full accent-primary-500">
+                    </div>
+                    <div>
+                        <div class="flex justify-between text-slate-600 dark:text-slate-300 mb-1"><span>Card size</span><span class="font-mono">${Math.round((cap.card_size || 1) * 100)}%</span></div>
+                        <input type="range" min="0.75" max="1.35" step="0.05" value="${cap.card_size || 1}" onchange="updateCapsulePref({ card_size: Number(this.value) })" class="w-full accent-primary-500">
+                    </div>
+                    <div>
+                        <div class="text-slate-500 dark:text-slate-400 mb-1">Capsule shortcuts</div>
+                        <div class="flex flex-wrap gap-1">
+                            ${['ask', 'voice', 'tasks', 'speed', 'models', 'mcp', 'history'].map(k => {
+                                const on = capShortcuts.includes(k);
+                                return `<button type="button" onclick="toggleCapsuleShortcut('${k}')" class="px-2 py-0.5 rounded border text-[10px] cursor-pointer ${on ? 'bg-primary-500 text-white border-primary-500' : 'border-slate-200 dark:border-white/10 text-slate-500'}">${k}</button>`;
+                            }).join('')}
+                        </div>
+                    </div>
+                </div>
+                <div class="rounded-lg bg-slate-900 text-slate-100 p-3 flex flex-col items-center justify-center relative overflow-hidden min-h-[120px]">
+                    <span class="absolute top-2 left-2.5 text-[9px] uppercase tracking-wider text-slate-400">Preview</span>
+                    <div style="opacity:${cap.idle_opacity || 0.92}; transform:scale(${cap.card_size || 1}); transition:all .2s"
+                         class="w-12 h-12 rounded-full bg-primary-500 shadow-lg flex items-center justify-center border-2 border-white/30">
+                        <i class="fas fa-robot text-white text-lg"></i>
+                    </div>
+                    <span class="text-[10px] text-slate-400 mt-2 font-mono">${cap.enabled ? (cap.auto_hide_edge ? 'Edge-snap · Auto-hide' : 'Edge-snap') : 'Disabled'}</span>
+                </div>
+            </div>
+        </div>` : '';
+
+    panel.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-semibold text-slate-800 dark:text-slate-100"><i class="fas fa-microchip text-primary-500 mr-1.5"></i>Live Execution Telemetry</span>
+                <span class="px-2 py-0.5 rounded-full text-[11px] font-medium ${mcpCls}">${escapeHtml(mcpText)}</span>
+                ${androidBadge}
+                <span class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300">${escapeHtml(headerModel)}</span>
+                ${pendingCount ? `<span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">${pendingCount} pending approvals</span>` : ''}
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+                <div class="inline-flex items-center gap-1" role="group" aria-label="Execution Speed Mode">
+                    ${speedBtn('fast', 'Fast', 'fa-bolt')}
+                    ${speedBtn('standard', 'Standard', 'fa-gauge')}
+                    ${speedBtn('human_like', 'Human-like', 'fa-hand')}
+                </div>
+                <button type="button" id="orch-models-btn" onclick="toggleOrchModelsPanel()"
+                        class="px-2.5 py-1 rounded-lg text-[11px] font-medium border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/5 cursor-pointer">
+                    <i class="fas fa-layer-group mr-1"></i>Models
+                </button>
+                <button type="button" id="orch-capsule-btn" onclick="toggleOrchCapsulePanel()"
+                        class="px-2.5 py-1 rounded-lg text-[11px] font-medium border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/5 cursor-pointer">
+                    <i class="fas fa-circle-dot mr-1"></i>Capsule
+                </button>
+                <button type="button" onclick="fetch('/api/mcp/reconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(()=>loadTaskBoard())"
+                        class="px-2.5 py-1 rounded-lg text-[11px] font-medium border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/5 cursor-pointer">
+                    <i class="fas fa-rotate mr-1"></i>Reconnect MCP
+                </button>
+            </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="rounded-lg bg-slate-50 dark:bg-white/[0.03] px-3 py-2">
+                <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Active Tasks &amp; Plans</div>
+                ${activeHtml}
+            </div>
+            <div class="rounded-lg bg-slate-50 dark:bg-white/[0.03] px-3 py-2">
+                <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Live Tool Execution Feed</div>
+                ${feedHtml}
+            </div>
+        </div>
+        ${modelsDrawer}
+        ${capsuleDrawer}`;
 }
 
 // Live while the board is on screen: running cards move on their own.
@@ -299,18 +661,32 @@ function renderBoardCard(task, approvals) {
         right = `<span class="board-card-time">${escapeHtml(boardRelTime(when))}</span>`;
     }
 
+    const isPaused = status === 'waiting' && !(task.awaiting_approval ?? approvals.length);
+    const stepTag = Array.isArray(task.plan) && task.plan.length
+        ? `<span class="text-[10px] font-mono text-slate-400">Step ${Math.min((task.current_step || 0) + 1, task.plan.length)}/${task.plan.length}</span>`
+        : '';
+    const quickPauseResume = status === 'running'
+        ? `<button type="button" data-board-pause title="Pause task" class="px-1.5 py-0.5 rounded text-[10px] bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 hover:bg-amber-100 cursor-pointer mr-1"><i class="fas fa-pause"></i></button>`
+        : (isPaused
+            ? `<button type="button" data-board-resume title="Resume task" class="px-1.5 py-0.5 rounded text-[10px] bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 cursor-pointer mr-1"><i class="fas fa-play"></i></button>`
+            : '');
+
     card.innerHTML = `
         <button class="board-card-action${status === 'stopping' ? ' hidden' : ''}" title="${escapeHtml(t(active ? 'board_cancel_task' : 'board_delete'))}">
             <i class="fas ${active ? 'fa-xmark' : 'fa-trash-can'}"></i>
         </button>
         <div class="board-card-head">${marker}<div class="board-card-title">${escapeHtml(task.title || '')}</div></div>
-        <div class="board-card-sub">${sub.join('<span class="sep">·</span>')}</div>
+        <div class="board-card-sub">${sub.join('<span class="sep">·</span>')}${stepTag ? `<span class="sep">·</span>${stepTag}` : ''}</div>
         ${callout}
-        <div class="board-card-foot">${boardOwner(task.agent_id)}${right}</div>`;
+        <div class="board-card-foot">${boardOwner(task.agent_id)}<span class="flex items-center gap-1">${quickPauseResume}${right}</span></div>`;
     card.querySelector('.board-card-action').addEventListener('click', (e) => {
         e.stopPropagation();
         boardTaskAction(active ? 'cancel' : 'delete', task);
     });
+    const pauseBtn = card.querySelector('[data-board-pause]');
+    if (pauseBtn) pauseBtn.addEventListener('click', (e) => { e.stopPropagation(); boardTaskAction('pause', task); });
+    const resumeBtn = card.querySelector('[data-board-resume]');
+    if (resumeBtn) resumeBtn.addEventListener('click', (e) => { e.stopPropagation(); boardTaskAction('resume', task); });
     card.addEventListener('click', () => openBoardDetail(task.id));
     return card;
 }
@@ -818,7 +1194,7 @@ function boardTaskAction(action, target) {
             if (boardHistoryIsOpen()) loadBoardHistory(true);
         })
         .catch(err => alert(err.message || t('board_action_failed')));
-    if (action === 'retry') { run(); return; }
+    if (action === 'retry' || action === 'pause' || action === 'resume') { run(); return; }
     showConfirmDialog({
         title: t(action === 'delete' ? 'board_delete_confirm_title' : 'board_cancel_confirm_title'),
         message: t(action === 'delete' ? 'board_delete_confirm_msg' : 'board_cancel_confirm_msg'),

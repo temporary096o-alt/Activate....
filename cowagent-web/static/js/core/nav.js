@@ -16,6 +16,7 @@ const VIEW_META = {
     knowledge:{ group: 'nav_manage',  page: 'menu_knowledge' },
     channels: { group: 'nav_manage',  page: 'menu_channels' },
     tasks:    { group: 'nav_chat',    page: 'menu_tasks_all' },
+    calling:  { group: 'nav_chat',    page: 'menu_calling' },
     // One background task, opened from the board.
     task:     { group: 'nav_chat',    page: 'task_page_crumb', nav: 'tasks' },
     logs:     { group: 'nav_monitor', page: 'menu_logs' },
@@ -237,6 +238,7 @@ function navigateTo(viewId, tab) {
         loadTasksView();
     }
     else if (viewId === 'logs') startLogStream();
+    else if (viewId === 'calling') { loadCallingView(false); switchCallingTab(tab || 'dialer'); }
     else if (viewId === 'chat') refreshModelSetup();
     else if (viewId === 'artifacts') loadArtifactsView();
     else if (viewId === 'custom') menuShowPage(tab);
