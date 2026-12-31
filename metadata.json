@@ -1,0 +1,6 @@
+{
+  "name": "CowAgent Console",
+  "description": "Live preview of the temporary096o-alt/CowAgent web console featuring multi-agent chat, skills, tools, knowledge wiki, memory, channels, scheduler, task board, artifacts, and live logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

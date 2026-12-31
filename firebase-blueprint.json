@@ -1,0 +1,53 @@
+{
+  "entities": {
+    "User": {
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 },
+        "display_name": { "type": "string", "maxLength": 100 },
+        "created_at": { "type": "number" }
+      },
+      "required": ["uid", "email"]
+    },
+    "Session": {
+      "properties": {
+        "session_id": { "type": "string", "maxLength": 128 },
+        "agent_id": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 200 },
+        "pinned": { "type": "boolean" },
+        "created_at": { "type": "number" },
+        "updated_at": { "type": "number" }
+      },
+      "required": ["session_id", "agent_id"]
+    },
+    "Device": {
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 100 },
+        "platform": { "type": "string", "maxLength": 32 },
+        "online": { "type": "boolean" },
+        "created_at": { "type": "number" }
+      },
+      "required": ["id", "name"]
+    }
+  },
+  "firestore": {
+    "paths": {
+      "users/{uid}": {
+        "schema": "User",
+        "read": "request.auth != null && request.auth.uid == uid",
+        "write": "request.auth != or request.auth.uid == uid"
+      },
+      "sessions/{sessionId}": {
+        "schema": "Session",
+        "read": "request.auth != null",
+        "write": "request.auth != null"
+      },
+      "devices/{deviceId}": {
+        "schema": "Device",
+        "read": "request.auth != null",
+        "write": "request.auth != null"
+      }
+    }
+  }
+}
