@@ -102,10 +102,13 @@ test('Gemini model catalog includes all valid chat models, reasoning metadata, a
   assert.equal(normalizeGeminiModel('gemini-3.1-pro-preview'), 'gemini-3.1-pro-preview');
   assert.equal(normalizeGeminiModel('gemini-4-argon'), 'gemini-3.1-pro-preview');
   assert.equal(normalizeGeminiModel('unknown-model'), DEFAULT_GEMINI_MODEL);
-  assert.equal(sanitizeThinkingLevel('gemini-3.1-pro-preview', 'xhigh'), 'xhigh');
+  assert.equal(sanitizeThinkingLevel('gemini-3.1-pro-preview', 'xhigh'), 'high');
+  assert.equal(sanitizeThinkingLevel('gemini-4-carbon', 'xhigh'), 'high');
+  assert.equal(sanitizeThinkingLevel('gemini-4-hydrogen', 'xhigh'), 'xhigh');
   assert.equal(sanitizeThinkingLevel('gemini-4-neon', 'minimal'), 'low');
   assert.equal(sanitizeThinkingLevel('gemini-helium', 'minimal'), 'minimal');
   assert.equal(sanitizeThinkingLevel('gemini-3.5-flash-lite', 'minimal'), 'minimal');
+  assert.equal(sanitizeThinkingLevel('gemini-3.8-flash-lite-tts', 'high'), undefined);
 
   assert.equal(DEFAULT_GEMINI_MODEL, 'gemini-3.5-flash-lite');
   assert.equal(shouldFallbackModelError(new Error('429 RESOURCE_EXHAUSTED')), true);
@@ -130,6 +133,9 @@ test('Gemini model catalog includes all valid chat models, reasoning metadata, a
   assert.ok(reasoning.reasoning_by_model['gemini-4-hydrogen'].options.some((o: any) => o.value === 'xhigh'));
   assert.ok(reasoning.reasoning_by_model['gemini-3.5-flash-lite'].options.some((o: any) => o.value === 'minimal'));
 
+  const missingKeyMsg = formatGeminiError(new Error('GEMINI_API_KEY is not configured in the server environment.'), 'gemini-3.5-flash-lite');
+  assert.ok(missingKeyMsg.includes('Settings > Secrets'));
+
   const msg = formatGeminiError(new Error('429 Rate limit exceeded for model gemini-helium'), 'gemini-helium');
   assert.ok(msg.includes('gemini-helium'));
   assert.ok(msg.includes('rate limit'));
@@ -142,7 +148,9 @@ test('buildProviderOverview & buildCapabilitiesOverview expose provider_models a
   const providers = buildProviderOverview();
   const gemini = providers.find((p) => p.id === 'gemini') as any;
   assert.ok(gemini);
+  assert.equal(gemini.preview_ready, true);
   assert.equal(Array.isArray(gemini.catalog), true);
+  assert.ok(gemini.effective.length >= 25);
   assert.ok(gemini.reasoning?.supported);
   assert.ok(gemini.labels['gemini-3.5-flash-lite']);
 
@@ -152,6 +160,8 @@ test('buildProviderOverview & buildCapabilitiesOverview expose provider_models a
     voiceReplyMode: 'voice_if_voice',
   });
   assert.equal(caps.chat.model, 'gemini-3.5-flash-lite');
+  assert.equal(caps.chat.preview_ready, true);
+  assert.equal(caps.tts.current_provider, 'gemini');
   assert.equal(caps.tts.model, 'gemini-3.8-flash-tts');
   assert.equal(caps.tts.current_voice, 'Puck');
   assert.equal(caps.tts.reply_mode, 'voice_if_voice');
@@ -370,4 +380,51 @@ test('auth utilities hash/verify scrypt passwords, create opaque hashed tokens, 
   assert.equal(checkRateLimit(bucket, 3).locked, false);
 });
 
+test('PWA manifest, PNG icons, service worker, and console HTML head tags are complete and compliant', () => {
+  const staticRoot = path.resolve(process.cwd(), 'cowagent-web', 'static');
+  const pwaDir = path.join(staticRoot, 'pwa');
+  const publicDir = path.resolve(process.cwd(), 'public');
+
+  const manifestRaw = fs.readFileSync(path.join(pwaDir, 'manifest.webmanifest'), 'utf8');
+  const manifest = JSON.parse(manifestRaw);
+  assert.equal(manifest.id, '/');
+  assert.equal(manifest.start_url, '/');
+  assert.equal(manifest.scope, '/');
+  assert.equal(manifest.display, 'standalone');
+  assert.ok(typeof manifest.short_name === 'string' && manifest.short_name.length <= 12);
+  assert.ok(manifest.icons.some((i: any) => i.sizes === '192x192' && i.purpose === 'any'));
+  assert.ok(manifest.icons.some((i: any) => i.sizes === '512x512' && i.purpose === 'any'));
+  assert.ok(manifest.icons.some((i: any) => i.sizes === '512x512' && i.purpose === 'maskable'));
+
+  // Verify real PNG magic headers and dimensions on required icons
+  const pngExpectations: Array<[string, number, number]> = [
+    ['pwa-192x192.png', 192, 192],
+    ['pwa-512x512.png', 512, 512],
+    ['pwa-maskable-512x512.png', 512, 512],
+    ['apple-touch-icon.png', 180, 180],
+  ];
+  for (const [name, expectedW, expectedH] of pngExpectations) {
+    for (const dir of [pwaDir, publicDir]) {
+      const buf = fs.readFileSync(path.join(dir, name));
+      assert.equal(buf.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+      assert.equal(buf.readUInt32BE(16), expectedW);
+      assert.equal(buf.readUInt32BE(20), expectedH);
+    }
+  }
+
+  const swSource = fs.readFileSync(path.join(staticRoot, 'sw.js'), 'utf8');
+  assert.ok(swSource.includes("'/api/'"));
+  assert.ok(swSource.includes("'/stream'"));
+  assert.ok(swSource.includes("'/instance-sw.js'"));
+  assert.ok(swSource.includes('cow-instance'));
+
+  const html = renderConsoleHtml(path.resolve(process.cwd(), 'cowagent-web'), 'en');
+  assert.ok(html.includes('<link rel="manifest" href="/manifest.webmanifest">'));
+  assert.ok(html.includes('<link rel="apple-touch-icon" href="/apple-touch-icon.png">'));
+  assert.ok(html.includes('name="apple-mobile-web-app-capable" content="yes"'));
+  assert.ok(html.includes('id="pwa-install-btn"'));
+  assert.ok(html.includes('id="pwa-install-modal"'));
+  assert.ok(html.includes('id="pwa-offline-banner"'));
+  assert.ok(html.includes('/assets/js/core/pwa.js'));
+});
 

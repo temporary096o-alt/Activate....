@@ -2,8 +2,17 @@
 <html lang="zh" class="">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>CowAgent Console</title>
+    <meta name="theme-color" id="pwa-theme-color" content="#35a85b">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="CowAgent">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <link rel="icon" type="image/svg+xml" href="/icon.svg">
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png">
     <link rel="icon" href="/assets/favicon.ico" type="image/x-icon">
     <!-- Vendored third-party assets (no external CDN dependency).
          See channel/web/static/vendor/README.md for sources & versions. -->
@@ -218,6 +227,7 @@
 
 <!--#include templates/modals/instance-dialogs.html-->
 <!--#include templates/modals/assets-dialogs.html-->
+<!--#include templates/modals/pwa-install.html-->
 
     <!-- Split out of a single console.js. These are classic scripts, not
          modules: they share one global scope and `defer` runs them in this
@@ -247,6 +257,7 @@
     <!-- Declarations only; boot.js calls instanceBoot() before the first
          backend request, and auth.js consults instanceActive() on a 401. -->
     <script defer src="/assets/js/core/instances.js"></script>
+    <script defer src="/assets/js/core/pwa.js"></script>
 
     <!-- Ahead of chat/, not with the other views: chat/state.js computes
          sessionId at load time and activeSessionStorageKey() reads

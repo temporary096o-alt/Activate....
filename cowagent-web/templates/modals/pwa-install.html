@@ -1,0 +1,51 @@
+    <!-- PWA Install Guide Modal (iOS Safari / Desktop fallback when native prompt is deferred) -->
+    <div id="pwa-install-modal" class="fixed inset-0 bg-black/50 z-[210] hidden flex items-center justify-center p-4"
+         onclick="if (event.target === this) closePWAInstallModal()">
+        <div class="bg-panel rounded-2xl border border-slate-200 dark:border-white/10 shadow-xl w-full max-w-sm overflow-hidden">
+            <div class="p-6">
+                <div class="flex items-center gap-3 mb-4">
+                    <img src="/pwa-192x192.png" alt="CowAgent" class="w-11 h-11 rounded-xl shadow-sm flex-shrink-0">
+                    <div class="min-w-0">
+                        <h3 class="font-semibold text-slate-800 dark:text-slate-100 text-base" data-i18n="pwa_modal_title">Install CowAgent Console</h3>
+                        <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5" data-i18n="pwa_modal_sub">Run as a standalone app with offline shell support</p>
+                    </div>
+                </div>
+
+                <!-- iOS Safari Instructions -->
+                <div id="pwa-guide-ios" class="hidden space-y-2.5 text-sm text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-white/5 rounded-xl p-4 border border-slate-200/70 dark:border-white/10">
+                    <div class="flex items-start gap-2.5">
+                        <span class="w-5 h-5 rounded-full bg-primary-500/15 text-primary-600 dark:text-primary-400 text-xs font-semibold flex items-center justify-center flex-shrink-0 mt-0.5">1</span>
+                        <span data-i18n="pwa_ios_step1">Tap the Share button in Safari's toolbar.</span>
+                    </div>
+                    <div class="flex items-start gap-2.5">
+                        <span class="w-5 h-5 rounded-full bg-primary-500/15 text-primary-600 dark:text-primary-400 text-xs font-semibold flex items-center justify-center flex-shrink-0 mt-0.5">2</span>
+                        <span data-i18n="pwa_ios_step2">Scroll down and tap "Add to Home Screen".</span>
+                    </div>
+                </div>
+
+                <!-- Chromium / Desktop Browser Instructions -->
+                <div id="pwa-guide-browser" class="space-y-2.5 text-sm text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-white/5 rounded-xl p-4 border border-slate-200/70 dark:border-white/10">
+                    <div class="flex items-start gap-2.5">
+                        <span class="w-5 h-5 rounded-full bg-primary-500/15 text-primary-600 dark:text-primary-400 text-xs font-semibold flex items-center justify-center flex-shrink-0 mt-0.5">1</span>
+                        <span data-i18n="pwa_browser_step1">Open this console in its own top-level browser tab (not inside a preview iframe).</span>
+                    </div>
+                    <div class="flex items-start gap-2.5">
+                        <span class="w-5 h-5 rounded-full bg-primary-500/15 text-primary-600 dark:text-primary-400 text-xs font-semibold flex items-center justify-center flex-shrink-0 mt-0.5">2</span>
+                        <span data-i18n="pwa_browser_step2">Click the Install icon in the address bar or choose "Install CowAgent Console" from your browser menu.</span>
+                    </div>
+                </div>
+            </div>
+            <div class="flex items-center justify-end gap-2 px-6 py-3.5 border-t border-slate-100 dark:border-white/5">
+                <button type="button" onclick="closePWAInstallModal()"
+                        class="px-4 py-2 rounded-lg bg-primary-500 hover:bg-primary-600 text-white text-sm font-medium cursor-pointer transition-colors duration-150"
+                        data-i18n="pwa_modal_close">Got it</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Offline Connectivity Indicator -->
+    <div id="pwa-offline-banner" role="status" aria-live="polite"
+         class="hidden fixed bottom-4 left-4 z-[180] items-center gap-2 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-medium text-white shadow-lg">
+        <span class="h-2 w-2 rounded-full bg-white animate-pulse"></span>
+        <span data-i18n="pwa_offline_banner">Offline Mode — Cached console shell active</span>
+    </div>

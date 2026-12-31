@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="CowAgent">
+  <defs>
+    <linearGradient id="cw-bg" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#4ABE6E"/>
+      <stop offset="100%" stop-color="#35A85B"/>
+    </linearGradient>
+  </defs>
+  <circle cx="256" cy="256" r="236" fill="url(#cw-bg)"/>
+  <path d="M258 118c-79.5 0-144 58.6-144 131 0 33.4 13.7 63.9 36.2 87l-17.8 41.2c-2.6 6 2.8 12.4 9.1 10.6l54.8-15.6c19 7.6 39.9 11.8 61.7 11.8 79.5 0 144-58.6 144-131s-64.5-135-144-135z" fill="#FFFFFF"/>
+  <circle cx="208" cy="224" r="18" fill="#35A85B"/>
+  <circle cx="308" cy="224" r="18" fill="#35A85B"/>
+  <path d="M206 266c8 29 30 46 52 46s44-17 52-46c1.4-5.2-2.6-10-8-10H214c-5.4 0-9.4 4.8-8 10z" fill="#35A85B"/>
+</svg>

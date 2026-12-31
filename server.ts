@@ -604,8 +604,16 @@ app.post('/config', (req, res) => {
 });
 
 app.get('/api/models', (_req, res) => {
+  const primaryMcp = state.mcpServers.find((s) => s.isEnvManaged || s.permanentlyAttached) || state.mcpServers[0];
   res.json({
     status: 'success',
+    gemini_configured: isGeminiConfigured(),
+    mcp_power_source: {
+      attached: Boolean(primaryMcp && !primaryMcp.disabled),
+      name: primaryMcp?.name || '',
+      status: primaryMcp?.status || 'offline',
+      tool_count: primaryMcp?.tools.length || 0,
+    },
     providers: buildProviderOverview(),
     capabilities: buildCurrentCapabilities(),
   });
@@ -1103,6 +1111,45 @@ app.post('/message', (req, res) => {
   // Start async streaming generation immediately
   (async () => {
     const activeModel = normalizeGeminiModel(body.model || sess.settings.model || state.config.model || DEFAULT_GEMINI_MODEL);
+    if (!isGeminiConfigured()) {
+      const errMsg = formatGeminiError(new Error('GEMINI_API_KEY is not configured in the server environment.'), activeModel);
+      const errContent = `**Error:** ${errMsg}`;
+      const botTime = Math.floor(Date.now() / 1000);
+      sess.messages.push({
+        seq: botSeq,
+        role: 'assistant',
+        content: errContent,
+        timestamp: botTime,
+        speaker_agent_id: agent.id,
+        speaker_agent_name: agent.name,
+      });
+      sess.message_count = sess.messages.length;
+      sess.updated_at = botTime;
+      sess.preview = errContent.slice(0, 120);
+      schedulePersist(state);
+      pushLog('WARN', `Chat turn ${requestId} (${activeModel}) blocked: GEMINI_API_KEY missing`);
+      emitStreamEvent(streamState, { type: 'delta', content: errContent });
+      emitStreamEvent(streamState, {
+        type: 'done',
+        content: errContent,
+        user_seq: userSeq,
+        bot_seq: botSeq,
+        timestamp: botTime,
+      });
+      emitStreamEvent(streamState, { type: 'stream_end' });
+      streamState.done = true;
+      for (const sub of streamState.subscribers) {
+        try {
+          sub.end();
+        } catch {
+          // ignore closed socket
+        }
+      }
+      streamState.subscribers.clear();
+      setTimeout(() => activeStreams.delete(requestId), 120_000);
+      return;
+    }
+
     // Always ensure the permanent Android MCP server is live and loaded with real tool schemas
     for (const srv of state.mcpServers) {
       if (!srv.disabled && (srv.isEnvManaged || srv.permanentlyAttached)) {
@@ -1341,14 +1388,28 @@ app.post('/message', (req, res) => {
       pushLog('INFO', `Completed chat turn ${requestId} using ${result.model} (${result.usage.total_tokens} tokens)`);
     } catch (err: any) {
       const errMsg = formatGeminiError(err, activeModel);
+      const errContent = `**Error:** ${errMsg}`;
+      const botTime = Math.floor(Date.now() / 1000);
+      sess.messages.push({
+        seq: botSeq,
+        role: 'assistant',
+        content: errContent,
+        timestamp: botTime,
+        speaker_agent_id: agent.id,
+        speaker_agent_name: agent.name,
+      });
+      sess.message_count = sess.messages.length;
+      sess.updated_at = botTime;
+      sess.preview = errContent.slice(0, 120);
+      schedulePersist(state);
       pushLog('ERROR', `Chat turn ${requestId} (${activeModel}) failed: ${errMsg}`);
-      emitStreamEvent(streamState, { type: 'delta', content: `**Error:** ${errMsg}` });
+      emitStreamEvent(streamState, { type: 'delta', content: errContent });
       emitStreamEvent(streamState, {
         type: 'done',
-        content: `**Error:** ${errMsg}`,
+        content: errContent,
         user_seq: userSeq,
         bot_seq: botSeq,
-        timestamp: Math.floor(Date.now() / 1000),
+        timestamp: botTime,
       });
       emitStreamEvent(streamState, { type: 'stream_end' });
       streamState.done = true;
@@ -2495,6 +2556,38 @@ app.get('/api/logs/download', (_req, res) => {
 app.get('/instance-sw.js', (_req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.join(STATIC_ROOT, 'instance-sw.js'));
+});
+
+app.get('/sw.js', (_req, res) => {
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.setHeader('Service-Worker-Allowed', '/');
+  res.sendFile(path.join(STATIC_ROOT, 'sw.js'));
+});
+
+app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res) => {
+  res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(STATIC_ROOT, 'pwa', 'manifest.webmanifest'));
+});
+
+app.get(
+  ['/pwa-192x192.png', '/pwa-512x512.png', '/pwa-maskable-512x512.png', '/apple-touch-icon.png', '/icon.svg'],
+  (req, res) => {
+    const fileName = req.path.replace(/^\/+/, '');
+    if (fileName.endsWith('.svg')) {
+      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    } else {
+      res.setHeader('Content-Type', 'image/png');
+    }
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(path.join(STATIC_ROOT, 'pwa', fileName));
+  },
+);
+
+app.get('/favicon.ico', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.sendFile(path.join(STATIC_ROOT, 'favicon.ico'));
 });
 
 app.use('/assets', express.static(STATIC_ROOT, { maxAge: 0 }));

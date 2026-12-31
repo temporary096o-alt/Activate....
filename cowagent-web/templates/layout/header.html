@@ -44,6 +44,17 @@
 
                 <div class="flex-1"></div>
 
+                <!-- In-App PWA Install Button (hidden automatically in standalone mode) -->
+                <button id="pwa-install-btn" type="button" onclick="triggerPWAInstall()"
+                        class="hidden items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium
+                               bg-primary-500/10 text-primary-600 dark:text-primary-400
+                               hover:bg-primary-500/20 border border-primary-500/20
+                               cursor-pointer transition-colors duration-150"
+                        title="Install CowAgent App">
+                    <i class="fas fa-download text-xs"></i>
+                    <span id="pwa-install-label" class="hidden sm:inline" data-i18n="pwa_install_btn">Install App</span>
+                </button>
+
                 <!-- Approval inbox: only while background tasks are on (see approvals.js) -->
                 <div id="approval-bell" class="relative hidden">
                     <button id="approval-bell-btn" class="relative p-2 rounded-lg text-slate-500 dark:text-slate-400

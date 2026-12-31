@@ -1284,6 +1284,18 @@ const I18N = {
         shares_logs_back: '返回', shares_logs_visitor: '访客', shares_logs_agent: 'Agent',
         shares_logs_deleted: '访客已删除',
         shares_logs_event_clear: '访客清除了上下文', shares_logs_event_deleted: '访客删除了这个对话',
+        pwa_install_btn: '安装应用',
+        pwa_install_ios_btn: '添加到主屏幕',
+        pwa_install_tip: '安装 CowAgent 应用',
+        pwa_install_native_tip: '将 CowAgent 控制台安装为独立应用',
+        pwa_modal_title: '安装 CowAgent 控制台',
+        pwa_modal_sub: '作为独立桌面或移动应用运行，支持离线界面缓存',
+        pwa_ios_step1: '点击 Safari 工具栏底部的「分享」按钮。',
+        pwa_ios_step2: '向下滑动并点击「添加到主屏幕」。',
+        pwa_browser_step1: '请在独立的浏览器顶层标签页中打开本控制台（不要嵌套在预览窗口中）。',
+        pwa_browser_step2: '点击地址栏右侧的安装图标，或在浏览器菜单中选择「安装 CowAgent Console」。',
+        pwa_modal_close: '知道了',
+        pwa_offline_banner: '离线模式 — 当前正在使用已缓存的应用外壳',
     },
     'zh-Hant': {
 
@@ -2564,6 +2576,18 @@ const I18N = {
         shares_logs_back: '返回', shares_logs_visitor: '訪客', shares_logs_agent: 'Agent',
         shares_logs_deleted: '訪客已刪除',
         shares_logs_event_clear: '訪客清除了上下文', shares_logs_event_deleted: '訪客刪除了這個對話',
+        pwa_install_btn: '安裝應用',
+        pwa_install_ios_btn: '加入主畫面',
+        pwa_install_tip: '安裝 CowAgent 應用',
+        pwa_install_native_tip: '將 CowAgent 主控台安裝為獨立應用',
+        pwa_modal_title: '安裝 CowAgent 主控台',
+        pwa_modal_sub: '作為獨立桌面或行動應用執行，支援離線介面快取',
+        pwa_ios_step1: '點擊 Safari 工具列底部的「分享」按鈕。',
+        pwa_ios_step2: '向下捲動並點擊「加入主畫面」。',
+        pwa_browser_step1: '請在獨立的瀏覽器頂層分頁中開啟本主控台（勿巢狀於預覽框中）。',
+        pwa_browser_step2: '點擊網址列右側的安裝圖示，或在瀏覽器選單中選擇「安裝 CowAgent Console」。',
+        pwa_modal_close: '知道了',
+        pwa_offline_banner: '離線模式 — 目前正使用已快取的應用外殼',
         },
     en: {
         chat_scroll_to_bottom: 'Scroll to bottom',
@@ -3844,6 +3868,18 @@ const I18N = {
         shares_logs_back: 'Back', shares_logs_visitor: 'Visitor', shares_logs_agent: 'Agent',
         shares_logs_deleted: 'deleted by visitor',
         shares_logs_event_clear: 'Visitor cleared the context', shares_logs_event_deleted: 'Visitor deleted this chat',
+        pwa_install_btn: 'Install App',
+        pwa_install_ios_btn: 'Install App',
+        pwa_install_tip: 'Install CowAgent App',
+        pwa_install_native_tip: 'Install CowAgent Console as a standalone app',
+        pwa_modal_title: 'Install CowAgent Console',
+        pwa_modal_sub: 'Run as a standalone app with offline shell support',
+        pwa_ios_step1: 'Tap the Share button in Safari\'s toolbar.',
+        pwa_ios_step2: 'Scroll down and tap "Add to Home Screen".',
+        pwa_browser_step1: 'Open this console in its own top-level browser tab (not inside a preview iframe).',
+        pwa_browser_step2: 'Click the Install icon in the address bar or choose "Install CowAgent Console" from your browser menu.',
+        pwa_modal_close: 'Got it',
+        pwa_offline_banner: 'Offline Mode — Cached console shell active',
     }
 };
 
@@ -3923,6 +3959,7 @@ function applyI18n() {
     if (websiteLink) websiteLink.href = currentLang === 'zh' ? 'https://cowagent.cn' : 'https://cowagent.ai';
     // Workspace panel content is rendered by JS, not data-i18n attributes.
     if (typeof relocalizeWorkspacePanel === 'function') relocalizeWorkspacePanel();
+    if (typeof refreshPWAInstallUI === 'function') refreshPWAInstallUI();
 }
 
 // Single entry point for switching language. Updates the in-memory language,

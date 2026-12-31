@@ -236,9 +236,9 @@ function initConfigView(data) {
     const providerOpts = providerIds.map(pid => ({ value: pid, label: localizedLabel(configProviders[pid].label) }));
     cfgProviderValue = detected || providerIds.find(cfgProviderHasKey) || (providerOpts[0] ? providerOpts[0].value : '');
 
-    // An older or keyless bot type (codex, custom, one the list doesn't know) is never shown as empty.
     const knownKeyedBot = !data.bot_type || (!!configProviders[data.bot_type] && !['codex', 'custom'].includes(data.bot_type));
-    const empty = knownKeyedBot && !data.use_linkai && !Object.keys(configProviders).some(cfgProviderHasKey);
+    const hasAnyReady = Object.keys(configProviders).some(cfgProviderConfigured);
+    const empty = knownKeyedBot && !data.use_linkai && !hasAnyReady;
     document.getElementById('cfg-model-empty').classList.toggle('hidden', !empty);
     document.getElementById('cfg-model-fields').classList.toggle('hidden', empty);
 
@@ -358,7 +358,7 @@ function detectProvider(model) {
 function cfgProviderConfigured(pid) {
     const p = configProviders[pid];
     if (!p) return false;
-    return cfgProviderHasKey(pid) || !!configSignedIn[pid];
+    return cfgProviderHasKey(pid) || !!p.preview_ready || !!configSignedIn[pid];
 }
 
 // A key on record, or a custom provider (which always carries one).
@@ -381,6 +381,17 @@ async function openCfgVendor(pid) {
     openVendorModal(pid);
 }
 
+function _cfgModelOptions(p) {
+    const labels = (p && p.labels) || {};
+    const opts = (p && p.models ? p.models : []).map(m => ({
+        value: m,
+        label: m,
+        hint: labels[m] || '',
+    }));
+    opts.push({ value: '__custom__', label: t('config_custom_option') });
+    return opts;
+}
+
 function onProviderChange(pid) {
     cfgProviderValue = pid || getDropdownValue(document.getElementById('cfg-provider'));
     const p = configProviders[cfgProviderValue];
@@ -390,8 +401,7 @@ function onProviderChange(pid) {
     if (customTip) customTip.classList.toggle('hidden', cfgProviderValue !== 'custom');
 
     const modelEl = document.getElementById('cfg-model-select');
-    const modelOpts = (p.models || []).map(m => ({ value: m, label: m }));
-    modelOpts.push({ value: '__custom__', label: t('config_custom_option') });
+    const modelOpts = _cfgModelOptions(p);
 
     // Restore a custom model the user typed for this provider earlier in the
     // session (kept in configCustomModelByProvider). Fall back to the first
@@ -437,16 +447,13 @@ function syncModelSelection(model) {
     if (!p) return;
 
     const modelEl = document.getElementById('cfg-model-select');
+    const modelOpts = _cfgModelOptions(p);
     if (p.models && p.models.includes(model)) {
-        const modelOpts = (p.models || []).map(m => ({ value: m, label: m }));
-        modelOpts.push({ value: '__custom__', label: t('config_custom_option') });
         initDropdown(modelEl, modelOpts, model, onModelSelectChange);
         cfgModelValue = model;
         document.getElementById('cfg-model-custom-wrap').classList.add('hidden');
     } else {
         cfgModelValue = '__custom__';
-        const modelOpts = (p.models || []).map(m => ({ value: m, label: m }));
-        modelOpts.push({ value: '__custom__', label: t('config_custom_option') });
         initDropdown(modelEl, modelOpts, '__custom__', onModelSelectChange);
         document.getElementById('cfg-model-custom-wrap').classList.remove('hidden');
         document.getElementById('cfg-model-custom').value = model;

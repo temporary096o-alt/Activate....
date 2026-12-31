@@ -32,7 +32,7 @@ function _chatModelReady(state) {
     if (chat.use_linkai && linkai && linkai.configured) return true;
     const provider = providers.find(p => p.id === chat.current_provider);
     if (!provider) return true;
-    return !!(provider.configured || (provider.is_custom && (provider.custom_name || provider.api_base)));
+    return !!(provider.configured || provider.preview_ready || (provider.is_custom && (provider.custom_name || provider.api_base)));
 }
 
 function _modelsPost(body) {

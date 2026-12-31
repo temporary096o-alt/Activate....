@@ -1,0 +1,56 @@
+{
+  "id": "/",
+  "name": "CowAgent Console",
+  "short_name": "CowAgent",
+  "description": "Multi-agent AI console featuring Gemini models, Android Remote Control MCP, skills, knowledge wiki, memory, and autonomous tasks.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#35a85b",
+  "background_color": "#111111",
+  "categories": ["productivity", "utilities", "developer"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "New Chat",
+      "short_name": "Chat",
+      "description": "Open CowAgent chat workspace",
+      "url": "/chat",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Background Tasks",
+      "short_name": "Tasks",
+      "description": "Monitor autonomous and scheduled tasks",
+      "url": "/scheduler",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Settings & Models",
+      "short_name": "Settings",
+      "description": "Configure Gemini models and MCP servers",
+      "url": "/settings",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}
