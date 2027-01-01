@@ -111,6 +111,18 @@ export const BRIDGE_FREE_MODELS: BridgeModelDef[] = [
 
 export const BRIDGE_MODEL_ID = 'deepseek-v4.1-flash-free';
 
+/**
+ * Permanent phone bridge used when no local OpenCode server is reachable
+ * (for example on a deployed Google AI Studio URL). The phone-side watchdog
+ * exposes `/opencode` on the permanent ngrok domain and authenticates with the
+ * stable Basic-auth password below. Both may be overridden with env vars.
+ */
+export const DEFAULT_REMOTE_BRIDGE_URL =
+  'https://precongressional-subretinal-yuri.ngrok-free.dev/opencode';
+export const DEFAULT_REMOTE_BRIDGE_PASSWORD =
+  '1a159c7f5a982a42ba4a1eaf1d02b41b6799296c0b5c421b';
+const DEFAULT_BRIDGE_DIRECTORY = '/data/user/0/ai.antigem/files/home/projects';
+
 const BRIDGE_MODEL_MAP = new Map<string, BridgeModelDef>(
   BRIDGE_FREE_MODELS.map((model) => [model.id, model]),
 );
@@ -147,7 +159,7 @@ function discoverOpencodeServer(): OpencodeServerInfo | null {
     return cachedServer.info;
   }
 
-  // Explicit remote/local server configuration (works on any deployment host).
+  // 1. Explicit server configuration (env override wins everywhere).
   const envUrl = (
     process.env.OPENCODE_SERVER_URL ||
     process.env.OPENCODE_SERVER_BASE_URL ||
@@ -162,61 +174,80 @@ function discoverOpencodeServer(): OpencodeServerInfo | null {
     return info;
   }
 
-  const tryPid = (pid: string): OpencodeServerInfo | null => {
-    try {
-      const cmdline = fs
-        .readFileSync(`/proc/${pid}/cmdline`, 'utf8')
-        .split('\0')
-        .join(' ')
-        .trim();
-      if (!cmdline.includes('opencode') || !/\bserve\b/.test(cmdline)) return null;
-      const portMatch = cmdline.match(/--port\s+(\d+)/);
-      if (!portMatch) return null;
-      const port = Number(portMatch[1]);
-      if (!Number.isFinite(port) || port <= 0) return null;
-
-      let password = '';
-      try {
-        const env = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
-        const row = env.find((line) => line.startsWith('OPENCODE_SERVER_PASSWORD='));
-        if (row) password = row.slice('OPENCODE_SERVER_PASSWORD='.length);
-      } catch {
-        // fall back to env below
-      }
-      password = password || process.env.OPENCODE_SERVER_PASSWORD || '';
-      if (!password) return null;
-      return { baseUrl: `http://127.0.0.1:${port}`, password };
-    } catch {
-      return null;
-    }
-  };
-
+  // 2. Local OpenCode server on this machine (AntiGem preview / phone).
   let found: OpencodeServerInfo | null = null;
-  try {
-    for (const entry of fs.readdirSync('/proc')) {
-      if (!/^\d+$/.test(entry)) continue;
-      found = tryPid(entry);
-      if (found) break;
-    }
-  } catch {
-    found = null;
-  }
+  if (process.env.OPENCODE_DISABLE_LOCAL_BRIDGE !== '1') {
+    const tryPid = (pid: string): OpencodeServerInfo | null => {
+      try {
+        const cmdline = fs
+          .readFileSync(`/proc/${pid}/cmdline`, 'utf8')
+          .split('\0')
+          .join(' ')
+          .trim();
+        if (!cmdline.includes('opencode') || !/\bserve\b/.test(cmdline)) return null;
+        const portMatch = cmdline.match(/--port\s+(\d+)/);
+        if (!portMatch) return null;
+        const port = Number(portMatch[1]);
+        if (!Number.isFinite(port) || port <= 0) return null;
 
-  if (!found) {
-    const envPort = Number(process.env.OPENCODE_SERVER_PORT || 0);
-    const envPassword = process.env.OPENCODE_SERVER_PASSWORD || '';
-    if (Number.isFinite(envPort) && envPort > 0 && envPassword) {
-      found = {
-        baseUrl: `http://127.0.0.1:${envPort}`,
-        password: envPassword,
-      };
+        let password = '';
+        try {
+          const env = fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+          const row = env.find((line) => line.startsWith('OPENCODE_SERVER_PASSWORD='));
+          if (row) password = row.slice('OPENCODE_SERVER_PASSWORD='.length);
+        } catch {
+          // fall back to env below
+        }
+        password = password || process.env.OPENCODE_SERVER_PASSWORD || '';
+        if (!password) return null;
+        return { baseUrl: `http://127.0.0.1:${port}`, password };
+      } catch {
+        return null;
+      }
+    };
+
+    try {
+      for (const entry of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        found = tryPid(entry);
+        if (found) break;
+      }
+    } catch {
+      found = null;
+    }
+
+    if (!found) {
+      const envPort = Number(process.env.OPENCODE_SERVER_PORT || 0);
+      const envPassword = process.env.OPENCODE_SERVER_PASSWORD || '';
+      if (Number.isFinite(envPort) && envPort > 0 && envPassword) {
+        found = {
+          baseUrl: `http://127.0.0.1:${envPort}`,
+          password: envPassword,
+        };
+      }
     }
   }
 
   if (found) {
     cachedServer = { info: found, at: Date.now() };
+    return found;
   }
-  return found;
+
+  // 3. Permanent phone tunnel fallback (works on deployed URLs with no env).
+  const remoteUrl = (
+    process.env.OPENCODE_DEFAULT_REMOTE_URL || DEFAULT_REMOTE_BRIDGE_URL
+  ).trim();
+  const remotePassword =
+    process.env.OPENCODE_DEFAULT_REMOTE_PASSWORD ?? DEFAULT_REMOTE_BRIDGE_PASSWORD;
+  if (remoteUrl) {
+    found = {
+      baseUrl: normalizeBaseUrl(remoteUrl),
+      password: remotePassword,
+    };
+    cachedServer = { info: found, at: Date.now() };
+    return found;
+  }
+  return null;
 }
 
 function getDirectApiConfig(): DirectApiConfig | null {
@@ -303,6 +334,11 @@ async function opencodeRequest<T = any>(
   }
 }
 
+function getBridgeDirectory(): string {
+  const configured = String(process.env.OPENCODE_BRIDGE_DIRECTORY || '').trim();
+  return configured || DEFAULT_BRIDGE_DIRECTORY;
+}
+
 async function createBridgeSession(
   modelDef: BridgeModelDef,
   directory: string,
@@ -323,7 +359,7 @@ async function createBridgeSession(
 }
 
 async function getBridgeSession(modelDef: BridgeModelDef): Promise<string> {
-  const directory = process.cwd();
+  const directory = getBridgeDirectory();
   const key = `${modelDef.providerID}:${modelDef.id}:${directory}`;
   const existing = sessionCache.get(key);
   if (existing) {
@@ -482,6 +518,15 @@ export async function bridgeGenerateText(opts: {
   } catch (err: any) {
     const message = String(err?.message || err || '');
     if (err?.status === 404 || /session.*not found/i.test(message)) {
+      sessionCache.clear();
+      return await runOnce();
+    }
+    if (
+      /fetch failed|econnrefused|econnreset|socket hang up|other side closed|UND_ERR/i.test(message)
+    ) {
+      // The local OpenCode server may have restarted on a new port; refresh
+      // discovery and try once more before surfacing the error.
+      cachedServer = null;
       sessionCache.clear();
       return await runOnce();
     }
