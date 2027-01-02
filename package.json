@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
+    "build:firebase-gemini": "esbuild providers/firebase-gemini/browser-entry.ts --bundle --format=iife --platform=browser --target=es2020 --minify --outfile=cowagent-web/static/js/vendor/firebase-gemini-backup.js",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

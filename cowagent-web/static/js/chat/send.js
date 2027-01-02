@@ -165,6 +165,142 @@ function dispatchMessage(text, attachments, spoken) {
 // Only composer sends own a dispatch key in the message queue.
 function postChatTurn(body, loadingEl, timestamp, titleInfo, dispatchKey) {
     const owner = { session_id: body.session_id, agent_id: body.agent_id };
+
+    // Strictly isolated manual-only branch: ONLY runs when user explicitly
+    // selected "Firebase Gemini Backup (Free Tier)" in the model selector.
+    // Never falls back to /message or any existing provider on error.
+    const selectedProvider =
+        typeof _sessCfg !== 'undefined' && _sessCfg && _sessCfg.model && _sessCfg.model.provider;
+    if (selectedProvider === 'firebase-gemini-backup') {
+        (async () => {
+            const active = isCurrentTurnOwner(owner);
+            let botEl = null;
+            let contentEl = null;
+            const abortCtrl = new AbortController();
+            const fbgReqId = `fbg-${Date.now()}`;
+            window._activeFirebaseGeminiAbort = { requestId: fbgReqId, controller: abortCtrl };
+            if (active && typeof setSendBtnCancelMode === 'function') {
+                // Allow clicking send/stop button or ESC to cancel streaming cleanly
+                const stopHandler = (ev) => {
+                    if (ev && ev.type === 'click') {
+                        const btn = document.getElementById('send-btn');
+                        if (!btn || !btn.classList.contains('cancel-mode')) return;
+                    }
+                    abortCtrl.abort();
+                };
+                setSendBtnCancelMode(fbgReqId);
+                const sendBtnEl = document.getElementById('send-btn');
+                if (sendBtnEl) {
+                    const onceCancel = () => stopHandler({ type: 'click' });
+                    sendBtnEl.addEventListener('click', onceCancel, { once: true });
+                    abortCtrl.signal.addEventListener('abort', () => sendBtnEl.removeEventListener('click', onceCancel), { once: true });
+                }
+            }
+
+            try {
+                if (!window.FirebaseGeminiBackup || typeof window.FirebaseGeminiBackup.runManualPrompt !== 'function') {
+                    throw {
+                        message: 'Firebase Gemini Backup SDK bundle is not loaded.',
+                        actionHint: 'Reload the console and check /firebase-gemini status.',
+                    };
+                }
+
+                // Collect multi-turn conversation context from rendered bubbles (excluding current loading/prompt)
+                const history = [];
+                const msgContainer = document.getElementById('chat-messages');
+                if (msgContainer) {
+                    const groups = Array.from(msgContainer.querySelectorAll('.user-message-group, .bot-message-group'));
+                    // Exclude the newly appended current user bubble at the end
+                    const pastGroups = groups.slice(0, Math.max(0, groups.length - 1)).slice(-14);
+                    for (const grp of pastGroups) {
+                        const isUser = grp.classList.contains('user-message-group');
+                        const rawText = (grp.dataset && grp.dataset.rawContent)
+                            || (grp.querySelector('.message-content, .markdown-body')?.textContent || '');
+                        const trimmed = String(rawText || '').trim();
+                        if (!trimmed) continue;
+                        history.push({ role: isUser ? 'user' : 'model', text: trimmed.slice(0, 6000) });
+                    }
+                }
+
+                // Read any uploaded attachments (images/PDF/audio/code) cleanly for multimodal inference
+                const media = [];
+                if (Array.isArray(body.attachments) && body.attachments.length && typeof window.FirebaseGeminiBackup.readAttachment === 'function') {
+                    const loaded = await Promise.all(
+                        body.attachments.slice(0, 4).map(att =>
+                            window.FirebaseGeminiBackup.readAttachment(att.file_path, att.file_type)
+                        ),
+                    );
+                    for (const item of loaded) {
+                        if (item && item.data) media.push(item);
+                    }
+                }
+
+                const result = await window.FirebaseGeminiBackup.runManualPrompt({
+                    prompt: body.message || (media.length ? 'Analyze the attached file(s).' : ''),
+                    history,
+                    media: media.length ? media : undefined,
+                    source: 'chat',
+                    sessionId: owner.session_id,
+                    agentId: owner.agent_id,
+                    signal: abortCtrl.signal,
+                    manualActivation: true,
+                    onChunk: (_delta, accumulated) => {
+                        if (!isCurrentTurnOwner(owner)) return;
+                        if (!botEl) {
+                            loadingEl?.remove();
+                            botEl = addBotMessage(accumulated, new Date());
+                            contentEl = botEl && botEl.querySelector('.message-content, .markdown-body');
+                        } else if (contentEl && typeof renderMarkdown === 'function') {
+                            contentEl.innerHTML = renderMarkdown(accumulated);
+                        } else if (contentEl) {
+                            contentEl.textContent = accumulated;
+                        }
+                    },
+                });
+                loadingEl?.remove();
+                if (active) {
+                    const finalText = result.text || '(Empty response)';
+                    if (!botEl) {
+                        botEl = addBotMessage(finalText, new Date(), null, { model: `firebase-gemini:${result.model}` });
+                    } else if (contentEl && typeof renderMarkdown === 'function') {
+                        contentEl.innerHTML = renderMarkdown(finalText);
+                    }
+                    resetSendBtnSendMode();
+                }
+                if (dispatchKey) {
+                    dispatchingKeys.delete(dispatchKey);
+                    onTurnSettled(dispatchKey, 'done');
+                }
+            } catch (err) {
+                loadingEl?.remove();
+                const isCancelled = err && (err.name === 'AbortError' || String(err.message || '').toLowerCase().includes('cancelled'));
+                const msg = isCancelled
+                    ? 'Request cancelled by user.'
+                    : ((err && err.message) || 'Firebase Gemini Backup request failed.');
+                const hint = (!isCancelled && err && err.actionHint) ? `\n\n${err.actionHint}` : '';
+                if (active) {
+                    addBotMessage(
+                        isCancelled
+                            ? '_Cancelled._'
+                            : `**Firebase Gemini Backup error** (no automatic fallback performed):\n${msg}${hint}`,
+                        new Date(),
+                    );
+                    resetSendBtnSendMode();
+                }
+                if (dispatchKey) {
+                    dispatchingKeys.delete(dispatchKey);
+                    if (isCancelled) onTurnSettled(dispatchKey, 'cancelled');
+                    else onDispatchFailed(dispatchKey);
+                }
+            } finally {
+                if (window._activeFirebaseGeminiAbort && window._activeFirebaseGeminiAbort.requestId === fbgReqId) {
+                    window._activeFirebaseGeminiAbort = null;
+                }
+            }
+        })();
+        return;
+    }
+
     const url = `/message?agent_id=${encodeURIComponent(owner.agent_id)}`;
     const MAX_RETRIES = 2;
 

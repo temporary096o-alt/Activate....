@@ -667,11 +667,11 @@ export async function probeMcpServer(server: {
 }> {
   const env = resolveMcpRuntimeEnv();
   const authType = server.authType || (server.token ? 'bearer' : 'none');
-  const token = server.isEnvManaged
-    ? env.token
-    : authType === 'none'
+  const explicitToken = (server.token || '').trim();
+  const token =
+    authType === 'none'
       ? ''
-      : (server.token || '').trim();
+      : explicitToken || (server.isEnvManaged ? env.token : '');
   const customHeaders = authType === 'custom_header' ? server.customHeaders : undefined;
   const candidates = [server.url, server.localUrl]
     .filter((u): u is string => Boolean(u && u.trim() && !isPlaceholderMcpUrl(u)));
@@ -752,10 +752,11 @@ export async function ensureMcpServerReady(
   }
   const env = resolveMcpRuntimeEnv();
   if (server.isEnvManaged) {
-    if (env.url) server.url = env.url;
-    if (env.localUrl) server.localUrl = env.localUrl;
-    server.hasAuth = Boolean(env.token);
-    server.authType = env.token ? 'bearer' : 'none';
+    if (env.url && !server.url) server.url = env.url;
+    if (env.localUrl && !server.localUrl) server.localUrl = env.localUrl;
+    const effectiveToken = (server.token || '').trim() || env.token;
+    server.hasAuth = Boolean(effectiveToken);
+    server.authType = effectiveToken ? 'bearer' : 'none';
     server.permanentlyAttached = true;
   }
   const probe = await probeMcpServer({
@@ -818,11 +819,11 @@ export async function callMcpTool(
 ): Promise<string> {
   const env = resolveMcpRuntimeEnv();
   const authType = server.authType || (server.token ? 'bearer' : 'none');
-  const token = server.isEnvManaged
-    ? env.token
-    : authType === 'none'
+  const explicitToken = (server.token || '').trim();
+  const token =
+    authType === 'none'
       ? ''
-      : (server.token || '').trim();
+      : explicitToken || (server.isEnvManaged ? env.token : '');
   const customHeaders = authType === 'custom_header' ? server.customHeaders : undefined;
   const candidates = [server.url, server.localUrl].filter(
     (u): u is string => Boolean(u && u.trim() && !isPlaceholderMcpUrl(u)),

@@ -112,15 +112,15 @@ export const BRIDGE_FREE_MODELS: BridgeModelDef[] = [
 export const BRIDGE_MODEL_ID = 'deepseek-v4.1-flash-free';
 
 /**
- * Permanent phone bridge used when no local OpenCode server is reachable
- * (for example on a deployed Google AI Studio URL). The phone-side watchdog
- * exposes `/opencode` on the permanent ngrok domain and authenticates with the
- * stable Basic-auth password below. Both may be overridden with env vars.
+ * Optional remote OpenCode bridge configured via environment variables
+ * (`OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD`, or
+ * `OPENCODE_DEFAULT_REMOTE_URL` / `OPENCODE_DEFAULT_REMOTE_PASSWORD`).
+ * No credentials are embedded in source code.
  */
 export const DEFAULT_REMOTE_BRIDGE_URL =
-  'https://precongressional-subretinal-yuri.ngrok-free.dev/opencode';
+  process.env.OPENCODE_DEFAULT_REMOTE_URL || '';
 export const DEFAULT_REMOTE_BRIDGE_PASSWORD =
-  '1a159c7f5a982a42ba4a1eaf1d02b41b6799296c0b5c421b';
+  process.env.OPENCODE_DEFAULT_REMOTE_PASSWORD || '';
 const DEFAULT_BRIDGE_DIRECTORY = '/data/user/0/ai.antigem/files/home/projects';
 
 const BRIDGE_MODEL_MAP = new Map<string, BridgeModelDef>(

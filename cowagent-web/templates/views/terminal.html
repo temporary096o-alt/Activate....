@@ -1,0 +1,120 @@
+                <!-- View: Developer Terminal & Workspace Files -->
+                <div id="view-terminal" class="view h-full bg-canvas">
+                    <div class="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-3 border-b border-slate-200 dark:border-slate-800 bg-panel flex-shrink-0">
+                        <div class="flex items-center gap-3 min-w-0">
+                            <span class="w-8 h-8 rounded-lg bg-primary-500/15 text-primary-600 dark:text-primary-400 flex items-center justify-center flex-shrink-0">
+                                <i class="fas fa-terminal text-sm" aria-hidden="true"></i>
+                            </span>
+                            <div class="min-w-0">
+                                <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">Terminal &amp; Workspace</h2>
+                                <p id="term-cwd-label" class="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">Loading runtime…</p>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-2 flex-wrap">
+                            <label class="sr-only" for="term-shell-select">Shell</label>
+                            <select id="term-shell-select" aria-label="Shell runtime" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"></select>
+                            <button type="button" onclick="termCreateSession()" class="text-xs px-2.5 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white font-medium cursor-pointer flex items-center gap-1.5">
+                                <i class="fas fa-plus" aria-hidden="true"></i> New tab
+                            </button>
+                            <button type="button" id="term-split-btn" onclick="termToggleSplit()" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer flex items-center gap-1.5" aria-pressed="true">
+                                <i class="fas fa-columns" aria-hidden="true"></i> Split Files
+                            </button>
+                            <button type="button" onclick="termOpenHistory()" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer flex items-center gap-1.5">
+                                <i class="fas fa-clock-rotate-left" aria-hidden="true"></i> History
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+                        <!-- Terminal pane -->
+                        <section class="flex-1 min-w-0 min-h-0 flex flex-col border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800">
+                            <div id="term-tabs" class="flex items-center gap-1 px-3 py-1.5 bg-slate-100/80 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 overflow-x-auto flex-shrink-0" role="tablist" aria-label="Terminal sessions"></div>
+                            <div class="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-900 text-slate-300 border-b border-slate-800 text-[11px] flex-shrink-0">
+                                <span id="term-status-line" class="font-mono truncate">Idle</span>
+                                <div class="flex items-center gap-1.5">
+                                    <button type="button" onclick="termStopActive()" class="px-2 py-0.5 rounded bg-amber-600/20 hover:bg-amber-600/35 text-amber-300 cursor-pointer">Stop</button>
+                                    <button type="button" onclick="termRestartActive()" class="px-2 py-0.5 rounded bg-sky-600/20 hover:bg-sky-600/35 text-sky-300 cursor-pointer">Restart</button>
+                                    <button type="button" onclick="termClearActive()" class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 cursor-pointer">Clear</button>
+                                    <button type="button" onclick="termDeleteActive()" class="px-2 py-0.5 rounded bg-red-600/20 hover:bg-red-600/35 text-red-300 cursor-pointer">Close tab</button>
+                                </div>
+                            </div>
+                            <pre id="term-output" class="flex-1 min-h-0 overflow-auto p-4 bg-slate-950 text-emerald-300 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words" aria-live="polite"></pre>
+                            <form id="term-exec-form" onsubmit="termSubmitCommand(event)" class="flex items-center gap-2 p-2.5 bg-slate-900 border-t border-slate-800 flex-shrink-0">
+                                <span class="text-emerald-400 font-mono text-xs pl-1">$</span>
+                                <input id="term-cmd-input" type="text" autocomplete="off" spellcheck="false" aria-label="Terminal command"
+                                       placeholder="Type a shell command (e.g. pwd, ls -la, node -v)…"
+                                       class="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-primary-500">
+                                <button type="submit" id="term-run-btn" class="px-3 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-xs font-medium cursor-pointer flex-shrink-0">Run</button>
+                            </form>
+                        </section>
+
+                        <!-- Workspace File Explorer & Editor pane -->
+                        <section id="term-files-pane" class="w-full lg:w-[440px] xl:w-[500px] min-h-[260px] lg:min-h-0 flex flex-col bg-panel flex-shrink-0">
+                            <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800 flex-shrink-0">
+                                <div class="min-w-0 flex items-center gap-1.5">
+                                    <i class="fas fa-folder-tree text-xs text-primary-500" aria-hidden="true"></i>
+                                    <span id="fs-path-label" class="text-xs font-mono text-slate-700 dark:text-slate-200 truncate">/</span>
+                                </div>
+                                <div class="flex items-center gap-1">
+                                    <button type="button" onclick="fsNavigateUp()" title="Parent folder" aria-label="Parent folder" class="w-7 h-7 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"><i class="fas fa-arrow-up text-[11px]"></i></button>
+                                    <button type="button" onclick="fsPromptNewFile()" title="New file" aria-label="New file" class="w-7 h-7 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"><i class="fas fa-file-circle-plus text-[11px]"></i></button>
+                                    <button type="button" onclick="fsPromptNewDir()" title="New folder" aria-label="New folder" class="w-7 h-7 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"><i class="fas fa-folder-plus text-[11px]"></i></button>
+                                    <button type="button" onclick="fsReload()" title="Refresh files" aria-label="Refresh files" class="w-7 h-7 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"><i class="fas fa-rotate-right text-[11px]"></i></button>
+                                </div>
+                            </div>
+                            <form onsubmit="fsSearch(event)" class="flex items-center gap-1.5 px-3 py-2 border-b border-slate-200 dark:border-slate-800 flex-shrink-0">
+                                <input id="fs-search-input" type="search" aria-label="Search workspace files" placeholder="Search files or text…"
+                                       class="flex-1 min-w-0 text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">
+                                <button type="submit" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Find</button>
+                            </form>
+                            <form id="fs-create-bar" onsubmit="fsSubmitCreate(event)" class="hidden flex items-center gap-1.5 px-3 py-2 bg-primary-50/60 dark:bg-primary-950/30 border-b border-slate-200 dark:border-slate-800 flex-shrink-0">
+                                <input id="fs-create-input" type="text" aria-label="New path name" placeholder="name or path"
+                                       class="flex-1 min-w-0 text-xs font-mono px-2.5 py-1.5 rounded-lg border border-primary-300 dark:border-primary-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">
+                                <button type="submit" id="fs-create-submit" class="text-xs px-2.5 py-1.5 rounded-lg bg-primary-600 text-white cursor-pointer">Create</button>
+                                <button type="button" onclick="fsCancelCreate()" class="text-xs px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 cursor-pointer">Cancel</button>
+                            </form>
+                            <div id="fs-list" class="h-44 overflow-auto divide-y divide-slate-100 dark:divide-slate-800/70 border-b border-slate-200 dark:border-slate-800 flex-shrink-0"></div>
+                            <div class="flex-1 min-h-0 flex flex-col">
+                                <div class="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-50 dark:bg-slate-900/50 border-b border-slate-200 dark:border-slate-800 flex-shrink-0">
+                                    <span id="fs-editor-title" class="text-[11px] font-mono text-slate-600 dark:text-slate-300 truncate">Select a file to inspect or edit</span>
+                                    <div class="flex items-center gap-1">
+                                        <button type="button" onclick="fsSaveFile()" id="fs-save-btn" class="text-[11px] px-2 py-1 rounded bg-primary-600 hover:bg-primary-700 text-white cursor-pointer disabled:opacity-40" disabled>Save</button>
+                                        <button type="button" onclick="fsDeleteActive()" id="fs-del-btn" class="text-[11px] px-2 py-1 rounded border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer disabled:opacity-40" disabled>Delete</button>
+                                    </div>
+                                </div>
+                                <textarea id="fs-editor" aria-label="Workspace file editor" spellcheck="false" placeholder="File contents appear here. Sensitive credential files are protected."
+                                          class="flex-1 min-h-0 w-full p-3 font-mono text-xs bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-100 resize-none focus:outline-none"></textarea>
+                            </div>
+                        </section>
+                    </div>
+
+                    <!-- Dangerous command approval modal -->
+                    <div id="term-approval-modal" class="hidden fixed inset-0 z-[120] bg-black/60 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="term-approval-title">
+                        <div class="w-full max-w-md rounded-xl bg-panel border border-amber-400/50 shadow-2xl p-5 space-y-3">
+                            <h3 id="term-approval-title" class="text-sm font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-2">
+                                <i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Explicit Command Approval
+                            </h3>
+                            <p id="term-approval-reason" class="text-xs text-slate-600 dark:text-slate-300"></p>
+                            <pre id="term-approval-cmd" class="p-2.5 rounded-lg bg-slate-950 text-amber-300 font-mono text-xs whitespace-pre-wrap break-all"></pre>
+                            <div class="flex justify-end gap-2 pt-1">
+                                <button type="button" onclick="termCloseApproval()" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs cursor-pointer">Cancel</button>
+                                <button type="button" onclick="termConfirmApproved()" class="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium cursor-pointer">Run once</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Command history drawer modal -->
+                    <div id="term-history-modal" class="hidden fixed inset-0 z-[120] bg-black/60 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="term-history-title">
+                        <div class="w-full max-w-2xl max-h-[80vh] flex flex-col rounded-xl bg-panel border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden">
+                            <div class="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+                                <h3 id="term-history-title" class="text-sm font-semibold text-slate-900 dark:text-slate-100">Command History</h3>
+                                <button type="button" onclick="document.getElementById('term-history-modal').classList.add('hidden')" aria-label="Close history" class="w-7 h-7 rounded hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><i class="fas fa-xmark"></i></button>
+                            </div>
+                            <div class="p-3 border-b border-slate-200 dark:border-slate-800">
+                                <input id="term-history-search" type="search" oninput="termLoadHistory()" placeholder="Filter command history…" aria-label="Filter command history"
+                                       class="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                            </div>
+                            <div id="term-history-list" class="flex-1 overflow-auto p-3 space-y-2 text-xs font-mono"></div>
+                        </div>
+                    </div>
+                </div>

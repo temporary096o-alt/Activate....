@@ -1,0 +1,159 @@
+                <!-- View: OS Studio (Self-Evolution, Plugins, Memory Search, Multi-Agent Teams) -->
+                <div id="view-os-studio" class="view h-full bg-canvas">
+                    <div class="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-3 border-b border-slate-200 dark:border-slate-800 bg-panel flex-shrink-0">
+                        <div class="flex items-center gap-3">
+                            <span class="w-8 h-8 rounded-lg bg-violet-500/15 text-violet-600 dark:text-violet-400 flex items-center justify-center flex-shrink-0">
+                                <i class="fas fa-cubes text-sm" aria-hidden="true"></i>
+                            </span>
+                            <div>
+                                <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">OS Studio</h2>
+                                <p class="text-[11px] text-slate-500 dark:text-slate-400">Self-evolution proposals, plugins, hybrid memory search, and agent teams</p>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-1 flex-wrap" role="tablist" aria-label="OS Studio sections">
+                            <button type="button" data-os-tab="evolution" onclick="osSwitchTab('evolution')" class="os-tab-btn px-3 py-1.5 rounded-lg text-xs font-medium bg-primary-600 text-white cursor-pointer">Self-Evolution</button>
+                            <button type="button" data-os-tab="plugins" onclick="osSwitchTab('plugins')" class="os-tab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Plugins</button>
+                            <button type="button" data-os-tab="memory" onclick="osSwitchTab('memory')" class="os-tab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Memory Search</button>
+                            <button type="button" data-os-tab="teams" onclick="osSwitchTab('teams')" class="os-tab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Agent Teams</button>
+                            <button type="button" data-os-tab="computer" onclick="osSwitchTab('computer')" class="os-tab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Computer</button>
+                        </div>
+                    </div>
+
+                    <div class="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
+                        <!-- Self-Evolution tab -->
+                        <div id="os-panel-evolution" class="os-panel max-w-4xl mx-auto space-y-4">
+                            <div class="p-4 rounded-xl bg-panel border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                                <div>
+                                    <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Deep Dream &amp; Proposal Review</h3>
+                                    <p class="text-xs text-slate-500 dark:text-slate-400">Generates reviewable proposals from real runtime logs, failed tasks, and memory size. Security policies are never modified automatically.</p>
+                                </div>
+                                <div class="flex items-center gap-2">
+                                    <button type="button" id="evo-toggle-btn" onclick="evoToggle()" class="text-xs px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Enabled</button>
+                                    <button type="button" onclick="evoReflect()" class="text-xs px-3 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white font-medium cursor-pointer">Run Reflection</button>
+                                </div>
+                            </div>
+                            <p id="evo-message" class="hidden text-xs px-3 py-2 rounded-lg bg-primary-50 dark:bg-primary-950/40 text-primary-700 dark:text-primary-300"></p>
+                            <div id="evo-proposals" class="space-y-3"></div>
+                            <div class="p-4 rounded-xl bg-panel border border-slate-200 dark:border-slate-800">
+                                <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Evolution Log</h4>
+                                <ul id="evo-logs" class="space-y-1 text-xs font-mono text-slate-600 dark:text-slate-400"></ul>
+                            </div>
+                        </div>
+
+                        <!-- Plugins tab -->
+                        <div id="os-panel-plugins" class="os-panel hidden max-w-5xl mx-auto space-y-4">
+                            <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                                <div class="lg:col-span-2 space-y-3">
+                                    <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Installed Plugins &amp; Tools</h3>
+                                    <div id="plugins-list" class="space-y-3"></div>
+                                </div>
+                                <form onsubmit="pluginRegister(event)" class="p-4 rounded-xl bg-panel border border-slate-200 dark:border-slate-800 space-y-3 h-fit">
+                                    <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Register Webhook Plugin</h3>
+                                    <input id="pl-name" type="text" required placeholder="Plugin name" aria-label="Plugin name" class="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                                    <input id="pl-url" type="url" required placeholder="https://example.com/webhook" aria-label="Webhook URL" class="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono">
+                                    <textarea id="pl-desc" rows="2" placeholder="Description" aria-label="Plugin description" class="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"></textarea>
+                                    <button type="submit" class="w-full text-xs py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white font-medium cursor-pointer">Register Plugin</button>
+                                    <p id="pl-status" class="text-[11px] text-slate-500"></p>
+                                </form>
+                            </div>
+                            <div class="p-4 rounded-xl bg-panel border border-slate-200 dark:border-slate-800">
+                                <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Last Plugin Output</h4>
+                                <pre id="pl-output" class="p-3 rounded-lg bg-slate-950 text-emerald-300 font-mono text-xs overflow-auto max-h-60 whitespace-pre-wrap">Run any enabled plugin to inspect live output.</pre>
+                            </div>
+                        </div>
+
+                        <!-- Memory Search tab -->
+                        <div id="os-panel-memory" class="os-panel hidden max-w-4xl mx-auto space-y-4">
+                            <div class="p-4 rounded-xl bg-panel border border-slate-200 dark:border-slate-800 space-y-3">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                    <form onsubmit="osMemorySearch(event)" class="flex-1 min-w-[240px] flex items-center gap-2">
+                                        <input id="os-mem-query" type="search" required placeholder="Hybrid BM25 + vector search across memory, knowledge, sessions &amp; tasks…" aria-label="Search memory"
+                                               class="flex-1 min-w-0 text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                                        <button type="submit" class="text-xs px-3 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white font-medium cursor-pointer">Search</button>
+                                    </form>
+                                </div>
+                                <div class="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                                    <button type="button" onclick="osConsolidateMemory(false)" class="text-xs px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Preview Consolidation</button>
+                                    <button type="button" onclick="osConsolidateMemory(true)" class="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium cursor-pointer">Commit Consolidation</button>
+                                    <button type="button" onclick="osDownloadMemoryBackup()" class="text-xs px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer flex items-center gap-1.5">
+                                        <i class="fas fa-download" aria-hidden="true"></i> Export Backup
+                                    </button>
+                                    <label class="text-xs px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                                        Restore JSON
+                                        <input id="os-mem-restore-file" type="file" accept="application/json,.json" class="hidden" onchange="osRestoreMemoryFile(event)">
+                                    </label>
+                                    <button type="button" onclick="osReindexSemanticMemory()" class="text-xs px-3 py-1.5 rounded-lg border border-primary-500/40 text-primary-700 dark:text-primary-300 hover:bg-primary-50 dark:hover:bg-primary-950/30 cursor-pointer">Reindex Semantic</button>
+                                    <span id="os-mem-index-badge" class="text-[10px] font-mono text-slate-500"></span>
+                                    <span id="os-mem-status" class="text-[11px] text-slate-500"></span>
+                                </div>
+                            </div>
+                            <div id="os-mem-results" class="space-y-3">
+                                <p class="text-xs text-slate-500">Runs local embeddings + BM25 Reciprocal Rank Fusion and proximity reranking across memory files, knowledge docs, sessions, and background tasks.</p>
+                            </div>
+                        </div>
+
+                        <!-- Multi-Agent Teams tab -->
+                        <div id="os-panel-teams" class="os-panel hidden max-w-5xl mx-auto space-y-4">
+                            <div class="p-4 rounded-xl bg-panel border border-slate-200 dark:border-slate-800 space-y-3">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                        <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Specialized Agent Team Presets</h3>
+                                        <p class="text-xs text-slate-500 dark:text-slate-400">Install all 8 role presets without overwriting existing agents, or run parallel subagents with real terminal, browser, memory, and MCP tools.</p>
+                                    </div>
+                                    <button type="button" onclick="teamInstallRoles()" class="text-xs px-3 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white font-medium cursor-pointer">Install Role Presets</button>
+                                </div>
+                                <div id="team-roles-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"></div>
+                            </div>
+
+                            <form onsubmit="teamDelegate(event)" class="p-4 rounded-xl bg-panel border border-slate-200 dark:border-slate-800 space-y-3">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                    <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Run Parallel Subagent Delegation</h3>
+                                    <div class="flex items-center gap-2">
+                                        <label class="sr-only" for="team-mode-select">Execution mode</label>
+                                        <select id="team-mode-select" aria-label="Execution mode" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                                            <option value="parallel">Parallel (up to 3 concurrent)</option>
+                                            <option value="sequential">Sequential</option>
+                                        </select>
+                                        <button type="button" onclick="teamSavePreset()" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Save Team</button>
+                                    </div>
+                                </div>
+                                <div id="team-save-bar" class="hidden flex flex-wrap items-center gap-2 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                                    <input id="team-save-name" type="text" placeholder="Team name (e.g. Docs & Security)" aria-label="Team name" class="flex-1 min-w-[180px] text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950">
+                                    <button type="button" onclick="teamConfirmSavePreset()" class="text-xs px-3 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white font-medium cursor-pointer">Save</button>
+                                    <button type="button" onclick="document.getElementById('team-save-bar').classList.add('hidden')" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer">Cancel</button>
+                                </div>
+                                <div id="team-saved-list" class="flex flex-wrap gap-1.5"></div>
+                                <div class="flex flex-wrap gap-2">
+                                    <input id="team-goal-input" type="text" required placeholder="Describe a goal (include a public https:// URL to engage Browser Agent)…" aria-label="Team delegation goal"
+                                           class="flex-1 min-w-[240px] text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                                    <button type="submit" id="team-run-btn" class="text-xs px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium cursor-pointer">Run Team</button>
+                                </div>
+                            </form>
+
+                            <div class="space-y-3">
+                                <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Delegation Run History &amp; Checkpoints</h4>
+                                <div id="team-runs-list" class="space-y-3"></div>
+                            </div>
+                        </div>
+
+                        <!-- Computer Control Adapter tab -->
+                        <div id="os-panel-computer" class="os-panel hidden max-w-4xl mx-auto space-y-4">
+                            <div class="p-4 rounded-xl bg-panel border border-slate-200 dark:border-slate-800 space-y-3">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                        <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Desktop Computer Control Adapter</h3>
+                                        <p class="text-xs text-slate-500 dark:text-slate-400">Extensible host adapter mirroring CowAgent's computer tool (Linux X11, macOS Quartz, Windows UIAutomation). All input actions require explicit approval.</p>
+                                    </div>
+                                    <button type="button" onclick="computerLoad()" class="text-xs px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Refresh</button>
+                                </div>
+                                <div id="comp-status-grid" class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs"></div>
+                                <div id="comp-missing" class="space-y-1 text-xs"></div>
+                                <div id="comp-setup" class="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 text-xs space-y-1"></div>
+                            </div>
+                            <div class="p-4 rounded-xl bg-panel border border-slate-200 dark:border-slate-800 space-y-2">
+                                <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Computer Control Activity Log</h4>
+                                <div id="comp-activity" class="text-xs text-slate-500">No desktop actions logged yet.</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>

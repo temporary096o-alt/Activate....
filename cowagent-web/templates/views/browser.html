@@ -1,0 +1,79 @@
+                <!-- View: Headless Browser Automation -->
+                <div id="view-browser" class="view h-full bg-canvas">
+                    <div class="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-3 border-b border-slate-200 dark:border-slate-800 bg-panel flex-shrink-0">
+                        <div class="flex items-center gap-3 min-w-0">
+                            <span class="w-8 h-8 rounded-lg bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 flex items-center justify-center flex-shrink-0">
+                                <i class="fas fa-globe text-sm" aria-hidden="true"></i>
+                            </span>
+                            <div class="min-w-0">
+                                <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">Browser Automation</h2>
+                                <p id="br-runtime-label" class="text-[11px] text-slate-500 dark:text-slate-400 truncate">Checking playwright-cli runtime…</p>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <label class="sr-only" for="br-session-select">Session</label>
+                            <select id="br-session-select" onchange="brSelectSession(this.value)" aria-label="Browser session" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"></select>
+                            <button type="button" onclick="brCreateSession()" class="text-xs px-2.5 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white font-medium cursor-pointer">New session</button>
+                            <button type="button" onclick="brAction('close')" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Close</button>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2 px-4 sm:px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 flex-shrink-0">
+                        <div class="flex items-center gap-1">
+                            <button type="button" onclick="brAction('back')" aria-label="Back" class="w-8 h-8 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 cursor-pointer"><i class="fas fa-arrow-left text-xs"></i></button>
+                            <button type="button" onclick="brAction('forward')" aria-label="Forward" class="w-8 h-8 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 cursor-pointer"><i class="fas fa-arrow-right text-xs"></i></button>
+                            <button type="button" onclick="brAction('reload')" aria-label="Reload" class="w-8 h-8 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 cursor-pointer"><i class="fas fa-rotate-right text-xs"></i></button>
+                        </div>
+                        <form onsubmit="brOpenUrl(event)" class="flex-1 min-w-[220px] flex items-center gap-2">
+                            <input id="br-url-input" type="url" required placeholder="https://example.com" aria-label="Public URL"
+                                   class="flex-1 min-w-0 text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono">
+                            <button type="submit" class="px-3 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-xs font-medium cursor-pointer">Open URL</button>
+                        </form>
+                        <button type="button" onclick="brAction('snapshot')" class="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 text-xs font-medium cursor-pointer">Snapshot</button>
+                        <button type="button" onclick="brAction('extract')" class="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 text-xs font-medium cursor-pointer">Extract Text</button>
+                        <button type="button" onclick="brAction('screenshot')" class="px-3 py-2 rounded-lg bg-slate-800 dark:bg-slate-700 text-white text-xs font-medium cursor-pointer">Screenshot</button>
+                    </div>
+
+                    <div class="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+                        <div class="flex-1 min-w-0 min-h-0 flex flex-col border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800">
+                            <div class="px-4 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800 bg-panel flex items-center justify-between">
+                                <span id="br-status-text">Ready. Private and local-network URLs are blocked.</span>
+                                <span class="font-mono" id="br-current-url"></span>
+                            </div>
+                            <div id="br-shot-wrap" class="hidden border-b border-slate-800 bg-slate-900 p-3 flex items-center justify-center max-h-64 overflow-hidden">
+                                <img id="br-shot-img" alt="Browser screenshot preview" class="max-h-56 w-auto rounded border border-slate-700 object-contain">
+                            </div>
+                            <pre id="br-output" class="flex-1 min-h-0 overflow-auto p-4 bg-slate-950 text-slate-100 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words" aria-live="polite">Open a public http(s) URL to launch an isolated headless Chromium session and inspect its accessibility snapshot.</pre>
+                        </div>
+
+                        <aside class="w-full lg:w-80 flex flex-col bg-panel p-4 gap-4 overflow-y-auto flex-shrink-0">
+                            <div class="space-y-2">
+                                <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Interact</h3>
+                                <div class="flex gap-2">
+                                    <input id="br-find-text" type="text" placeholder="Find text on page…" aria-label="Find text" class="flex-1 min-w-0 text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                                    <button type="button" onclick="brFind()" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Find</button>
+                                </div>
+                                <div class="flex gap-2">
+                                    <input id="br-target-ref" type="text" placeholder="Element ref (e.g. e5)" aria-label="Element ref" class="flex-1 min-w-0 text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono">
+                                    <button type="button" onclick="brClickRef()" class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 dark:bg-slate-700 text-white cursor-pointer">Click</button>
+                                </div>
+                                <div class="flex gap-2">
+                                    <input id="br-fill-text" type="text" placeholder="Text to fill into ref…" aria-label="Fill text" class="flex-1 min-w-0 text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                                    <button type="button" onclick="brFillRef()" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Fill</button>
+                                </div>
+                                <div class="flex gap-2">
+                                    <button type="button" onclick="brAction('scroll', { dy: -450 })" class="flex-1 text-xs py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Scroll up</button>
+                                    <button type="button" onclick="brAction('scroll', { dy: 450 })" class="flex-1 text-xs py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Scroll down</button>
+                                    <button type="button" onclick="brAction('press', { key: 'Enter' })" class="flex-1 text-xs py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">Enter</button>
+                                </div>
+                            </div>
+
+                            <div class="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-3">
+                                <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Session History</h3>
+                                <ul id="br-history-list" class="space-y-1 text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                                    <li class="text-slate-400">No visited pages yet.</li>
+                                </ul>
+                            </div>
+                        </aside>
+                    </div>
+                </div>
