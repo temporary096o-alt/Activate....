@@ -104,6 +104,9 @@ import {
   verifyWebhookSignature,
 } from './server/telephony/providers.ts';
 import type { CallRecord, CallWorkflow, TelephonyProviderId } from './server/telephony/types.ts';
+import { createFirebaseGeminiRouter } from './server/firebase-ai/routes.ts';
+import { firebaseAiService } from './server/firebase-ai/service.ts';
+import { getFirebaseModelDef, isFirebaseModelFreeEligible } from './server/firebase-ai/registry.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
@@ -929,7 +932,13 @@ app.get('/api/running_sessions', (_req, res) => {
 
 function buildSessionSettingsResponse(sess: SessionRecord) {
   const globalModel = normalizeGeminiModel(state.config.model || DEFAULT_GEMINI_MODEL);
-  const modelName = normalizeGeminiModel(sess.settings.model || globalModel);
+  const rawPinnedModel = String(sess.settings.model || '').trim();
+  const isFirebasePinned = rawPinnedModel.startsWith('firebase:');
+  const firebaseRawId = isFirebasePinned ? rawPinnedModel.slice('firebase:'.length).trim() : '';
+  const modelName = isFirebasePinned
+    ? firebaseRawId
+    : normalizeGeminiModel(rawPinnedModel || globalModel);
+  const activeProvider = isFirebasePinned ? 'firebase-gemini' : 'gemini';
   const globalPerm = String(state.config.agent_permission_mode || 'full-access');
   const pinnedPerm =
     sess.settings.permission_mode && sess.settings.permission_mode !== 'default'
@@ -943,6 +952,20 @@ function buildSessionSettingsResponse(sess: SessionRecord) {
     ]),
   );
 
+  const firebaseModels = firebaseAiService.getSelectableMainChatModels();
+  const firebaseLabels = Object.fromEntries(
+    firebaseModels.map((m) => {
+      const tier = m.freeTierStatus === 'preview' ? 'Preview' : 'Free';
+      const speed =
+        m.testStatus === 'working' && m.latencyMs !== null
+          ? ` · ${(m.latencyMs / 1000).toFixed(1)}s`
+          : m.testStatus === 'working'
+            ? ' · Fast'
+            : '';
+      return [m.id, `${m.displayName} · ${tier}${speed}`];
+    }),
+  );
+
   return {
     status: 'success',
     settings: {
@@ -950,11 +973,11 @@ function buildSessionSettingsResponse(sess: SessionRecord) {
       permission_mode: effectivePerm,
     },
     model: {
-      provider: 'gemini',
+      provider: activeProvider,
       model: modelName,
-      current_provider: 'gemini',
+      current_provider: activeProvider,
       current_model: modelName,
-      source: sess.settings.model ? 'session' : 'global',
+      source: rawPinnedModel ? 'session' : 'global',
       default_model: globalModel,
       default_provider: 'gemini',
       global: {
@@ -967,6 +990,12 @@ function buildSessionSettingsResponse(sess: SessionRecord) {
           label: { zh: 'Google Gemini', en: 'Google Gemini' },
           models: getSelectableChatModels(),
           labels: geminiLabels,
+        },
+        {
+          id: 'firebase-gemini',
+          label: { zh: 'Firebase Gemini (AI Logic)', en: 'Firebase Gemini (AI Logic)' },
+          models: firebaseModels.map((m) => m.id),
+          labels: firebaseLabels,
         },
       ],
     },
@@ -990,8 +1019,43 @@ app.post('/api/sessions/:sid/settings', (req, res) => {
   const sess = getOrCreateSession(req.params.sid, String(req.query.agent_id || state.defaultAgentId));
   const body = req.body || {};
   if (typeof body.model === 'string' && body.model.trim()) {
-    sess.settings.model = normalizeGeminiModel(body.model);
-    pushLog('INFO', `Session ${sess.session_id} switched model to ${sess.settings.model}`);
+    const requestedModel = body.model.trim();
+    const isFirebaseSelection =
+      body.provider === 'firebase-gemini' || requestedModel.startsWith('firebase:');
+    if (isFirebaseSelection) {
+      const cleanId = requestedModel.startsWith('firebase:')
+        ? requestedModel.slice('firebase:'.length).trim()
+        : requestedModel;
+      const def = getFirebaseModelDef(cleanId);
+      if (!def) {
+        return res.status(400).json({
+          status: 'error',
+          message: `Unknown Firebase AI Logic model "${cleanId}".`,
+        });
+      }
+      if (!isFirebaseModelFreeEligible(cleanId)) {
+        return res.status(403).json({
+          status: 'error',
+          message: `"${def.displayName}" requires paid billing and is blocked in Spark Free-Only mode.`,
+        });
+      }
+      if (!def.supportsTextChat) {
+        return res.status(400).json({
+          status: 'error',
+          message: `"${def.displayName}" is not a text chat model.`,
+        });
+      }
+      sess.settings.model = `firebase:${def.id}`;
+      try {
+        firebaseAiService.updateSettings({ selectedModel: def.id });
+      } catch {
+        // Keep session selection even if optional sync fails
+      }
+      pushLog('INFO', `Session ${sess.session_id} switched to isolated Firebase Gemini model ${def.id}`);
+    } else {
+      sess.settings.model = normalizeGeminiModel(requestedModel);
+      pushLog('INFO', `Session ${sess.session_id} switched model to ${sess.settings.model}`);
+    }
   } else if (body.model === null || body.reset_model) {
     delete sess.settings.model;
   }
@@ -1203,6 +1267,134 @@ app.post('/message', (req, res) => {
 
   // Start async streaming generation immediately
   (async () => {
+    const rawRequestedModel = String(body.model || sess.settings.model || '').trim();
+    const isFirebaseGeminiTurn =
+      body.provider === 'firebase-gemini' || rawRequestedModel.startsWith('firebase:');
+    if (isFirebaseGeminiTurn) {
+      const cleanId = rawRequestedModel.startsWith('firebase:')
+        ? rawRequestedModel.slice('firebase:'.length).trim()
+        : rawRequestedModel;
+      const displayModel = `firebase:${cleanId}`;
+      emitStreamEvent(streamState, {
+        type: 'stream_start',
+        model: displayModel,
+        provider: 'firebase-gemini',
+        agent_id: agent.id,
+        agent_name: agent.name,
+      });
+      try {
+        // Pass clean recent turns from THIS Main Chat session (without mixing Backup Chat history).
+        const mainChatHistory = sess.messages
+          .slice(-17, -1)
+          .filter((m) => {
+            const text = String(m.content || '').trim();
+            return (
+              text &&
+              (m.role === 'user' || m.role === 'assistant') &&
+              !text.startsWith('**Error (') &&
+              !text.startsWith('**Firebase Gemini Error (')
+            );
+          })
+          .map((m) => ({
+            role: (m.role === 'assistant' ? 'model' : 'user') as 'user' | 'model',
+            content: String(m.content),
+          }));
+
+        const fbResult = await firebaseAiService.chat({
+          prompt,
+          modelId: cleanId || undefined,
+          history: mainChatHistory,
+          persistHistory: false,
+          stream: true,
+          abortSignal: streamState.abortController.signal,
+          onChunk: (delta) => emitStreamEvent(streamState, { type: 'delta', content: delta }),
+        });
+        const botTime = Math.floor(Date.now() / 1000);
+        const usagePayload = {
+          prompt_tokens: fbResult.usage.inputTokens,
+          completion_tokens: fbResult.usage.outputTokens,
+          total_tokens: fbResult.usage.inputTokens + fbResult.usage.outputTokens,
+        };
+        const resolvedModelLabel = `firebase:${fbResult.modelId}`;
+        sess.messages.push({
+          seq: botSeq,
+          role: 'assistant',
+          content: fbResult.reply,
+          timestamp: botTime,
+          model: resolvedModelLabel,
+          speaker_agent_id: agent.id,
+          speaker_agent_name: agent.name,
+          usage: usagePayload,
+        });
+        sess.message_count = sess.messages.length;
+        sess.updated_at = botTime;
+        sess.preview = fbResult.reply.slice(0, 120);
+        schedulePersist(state);
+
+        emitStreamEvent(streamState, {
+          type: 'done',
+          content: fbResult.reply,
+          model: resolvedModelLabel,
+          user_seq: userSeq,
+          bot_seq: botSeq,
+          timestamp: botTime,
+          usage: usagePayload,
+        });
+        emitStreamEvent(streamState, { type: 'stream_end' });
+        streamState.done = true;
+        finishSync(200, {
+          status: 'success',
+          request_id: requestId,
+          session_id: sessionId,
+          provider: 'firebase-gemini',
+          model: resolvedModelLabel,
+          reply: fbResult.reply,
+          content: fbResult.reply,
+          usage: usagePayload,
+        });
+        pushLog('INFO', `Completed isolated Firebase Gemini turn ${requestId} using ${resolvedModelLabel}`);
+      } catch (err: any) {
+        const errMsg = String(err?.message || err || 'Firebase AI Logic request failed.');
+        const formatted = `**Firebase Gemini Error (${cleanId || 'unknown'}):** ${errMsg}`;
+        pushLog('ERROR', `Firebase Gemini turn ${requestId} (${cleanId}) failed: ${errMsg}`);
+        emitStreamEvent(streamState, { type: 'delta', content: formatted });
+        emitStreamEvent(streamState, {
+          type: 'done',
+          content: formatted,
+          model: displayModel,
+          user_seq: userSeq,
+          bot_seq: botSeq,
+          timestamp: Math.floor(Date.now() / 1000),
+        });
+        emitStreamEvent(streamState, { type: 'stream_end' });
+        streamState.done = true;
+        finishSync(err?.httpStatus || 502, {
+          status: 'error',
+          request_id: requestId,
+          session_id: sessionId,
+          provider: 'firebase-gemini',
+          kind: err?.kind || 'error',
+          consoleUrl: err?.consoleUrl || null,
+          model: displayModel,
+          reply: errMsg,
+          content: formatted,
+          message: errMsg,
+          error: errMsg,
+        });
+      } finally {
+        for (const sub of streamState.subscribers) {
+          try {
+            sub.end();
+          } catch {
+            // ignore closed socket
+          }
+        }
+        streamState.subscribers.clear();
+        setTimeout(() => activeStreams.delete(requestId), 120_000);
+      }
+      return;
+    }
+
     const activeModel = normalizeGeminiModel(body.model || sess.settings.model || state.config.model || DEFAULT_GEMINI_MODEL);
     bindSessionToModelAgent(sessionId, activeModel);
     emitStreamEvent(streamState, {
@@ -3177,6 +3369,8 @@ const CONSOLE_ROUTES = [
   '/scheduler/:sub',
   '/calling',
   '/calling/:sub',
+  '/firebase-gemini',
+  '/firebase-gemini/:sub',
   '/logs',
   '/logs/:sub',
   '/m/:id',
@@ -3632,6 +3826,9 @@ app.post('/api/calling/webhooks/:provider/inbound', (req, res) => {
   res.setHeader('Content-Type', 'text/xml; charset=utf-8');
   res.send(xml);
 });
+
+// Completely isolated Firebase AI Logic backup provider routes
+app.use('/api/firebase-gemini', createFirebaseGeminiRouter());
 
 // Fallback unknown API endpoints cleanly so UI never breaks on optional features
 app.use('/api', (_req, res) => {

@@ -1018,6 +1018,9 @@ function startSSE(requestId, loadingEl, timestamp, replayItems, resume, owner = 
                     const errModel = item.model || streamModel;
                     const errMsg = item.message ? String(item.message) : t('error_send');
                     addBotMessage(errMsg, new Date(), null, errModel ? { model: errModel } : null);
+                    if (typeof window.maybeOfferFirebaseGeminiBackup === 'function') {
+                        window.maybeOfferFirebaseGeminiBackup(errMsg);
+                    }
                 }
                 if (ownsComposer()) resetSendBtnSendMode();
             }

@@ -121,7 +121,15 @@ function _renderModelChip() {
     const label = document.getElementById('model-selector-label');
     if (label) label.textContent = _modelAlias(state.providers, activeProvider, model) || model || t('model_unset');
 
-    const tip = t('model_tip').replace('{name}', model || t('model_unset'))
+    const chipIcon = btn.querySelector('i.fas');
+    if (chipIcon) {
+        chipIcon.className = activeProvider === 'firebase-gemini'
+            ? 'fas fa-fire text-amber-500'
+            : 'fas fa-microchip';
+    }
+
+    const tip = (activeProvider === 'firebase-gemini' ? 'Firebase Gemini (AI Logic) · ' : '')
+        + t('model_tip').replace('{name}', model || t('model_unset'))
         + (state.source === 'global' ? ` · ${t('model_follow_global')}` : '')
         + (state.source === 'agent' ? ` · ${t('model_follow_agent')}` : '');
     btn.setAttribute('data-tooltip', tip);
@@ -304,10 +312,11 @@ function renderModelMenu() {
                 ? `<span class="composer-menu-name">${escapeHtml(alias)}</span>
                    <span class="composer-menu-desc break-all">${escapeHtml(m)}</span>`
                 : `<span class="composer-menu-name">${escapeHtml(m)}</span>`;
+            const rowIcon = p.id === 'firebase-gemini' ? 'fa-fire text-amber-500' : 'fa-microchip';
             parts.push(`
                 <button class="composer-menu-item ${active ? 'active' : ''}"
                         onclick="${action}">
-                    <i class="fas fa-microchip"></i>
+                    <i class="fas ${rowIcon}"></i>
                     <span class="composer-menu-body">
                         ${body}
                     </span>
@@ -346,7 +355,11 @@ async function _applySessionSettings(body) {
         });
         const data = await res.json();
         if (data.status !== 'success') { _wsToast(data.message || t('session_settings_failed')); return; }
-        _sessCfg = { model: data.model, permission: data.permission };
+        _sessCfg = {
+            model: data.model,
+            permission: data.permission,
+            team: data.team || (_sessCfg && _sessCfg.team),
+        };
         _renderPermissionChip();
         _renderModelChip();
     } catch (e) {

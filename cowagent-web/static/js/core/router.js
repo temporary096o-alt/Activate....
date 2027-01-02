@@ -31,6 +31,7 @@ const ROUTE_PATHS = {
     channels:  'integrations',
     tasks:     'scheduler',
     calling:   'calling',
+    'firebase-gemini': 'firebase-gemini',
     logs:      'logs',
 };
 
@@ -57,6 +58,7 @@ const ROUTE_TABS = {
     knowledge: ['docs', 'graph'],
     channels:  ['channels', 'users', 'settings'],
     calling:   ['dialer', 'history', 'contacts', 'workflows', 'provider'],
+    'firebase-gemini': ['models', 'chat', 'settings'],
 };
 
 // The tab a view opens on when the route does not name one. It is left out of
@@ -70,6 +72,7 @@ const ROUTE_DEFAULT_TABS = {
     knowledge: 'docs',
     channels:  'channels',
     calling:   'dialer',
+    'firebase-gemini': 'models',
 };
 
 // With background tasks on, the tasks view lands on the board, so that is the
@@ -156,6 +159,7 @@ function _routeApplyTab(view, tab) {
     else if (view === 'knowledge') switchKnowledgeTab(tab);
     else if (view === 'channels') setChannelsTab(tab);
     else if (view === 'calling') switchCallingTab(tab);
+    else if (view === 'firebase-gemini') switchFirebaseGeminiTab(tab);
     else if (ROUTE_ITEM_VIEWS[view]) navigateTo(view, tab);
 }
 

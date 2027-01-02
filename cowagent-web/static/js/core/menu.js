@@ -20,13 +20,14 @@ const MENU_BUILTINS = {
     channels:  { icon: 'fa-plug',             label: 'menu_channels' },
     tasks:     { icon: 'fa-list-check',       label: 'menu_tasks_all' },
     calling:   { icon: 'fa-phone',            label: 'menu_calling' },
+    'firebase-gemini': { icon: 'fa-fire',     label: 'menu_firebase_gemini' },
     logs:      { icon: 'fa-terminal',         label: 'menu_logs' },
 };
 
 // The built-in menu, as sidebar.html draws it before any script runs.
 const MENU_DEFAULT = [
     { id: 'chat',    views: ['chat', 'tasks', 'calling', 'artifacts'] },
-    { id: 'manage',  views: ['agents', 'config', 'skills', 'memory', 'knowledge', 'channels'] },
+    { id: 'manage',  views: ['agents', 'config', 'skills', 'memory', 'knowledge', 'channels', 'firebase-gemini'] },
     { id: 'monitor', views: ['logs'] },
 ];
 // Built-in pages that start hidden, so only the menu editor offers them.
